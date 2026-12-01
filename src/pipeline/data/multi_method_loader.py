@@ -49,14 +49,18 @@ REAL_FOLDER_MARKERS = {
 # Super-category folder prefixes/names
 SUPER_CATEGORY_MAP = {
     "fs": "FS",
+    "faceswap": "FS",
     "face-swap": "FS",
     "face_swap": "FS",
     "face-swapping": "FS",
     "face_swapping": "FS",
     "fr": "FR",
+    "facereenact": "FR",
+    "face-reenact": "FR",
     "face-reenactment": "FR",
     "face_reenactment": "FR",
     "tf": "TF",
+    "talkingface": "TF",
     "talking-face": "TF",
     "talking_face": "TF",
     "talking-head": "TF",
@@ -74,20 +78,20 @@ SUPER_CATEGORY_MAP = {
 KNOWN_METHOD_TO_SUPERCATEGORY = {
     # FS (Face-Swap)
     "faceswap": "FS", "fsgan": "FS", "deepfacelab": "FS", "dfl": "FS",
-    "simswap": "FS", "infoswap": "FS", "facedancer": "FS", "mobileswap": "FS",
+    "simswap": "FS", "infoswap": "FS", "facedancer": "FS", "mobileswap": "FS", "mobilefaceswap": "FS",
     "inswap": "FS", "inswapper": "FS", "uniface": "FS", "blendface": "FS",
     "e4s": "FS", "megafs": "FS", "hififace": "FS", "faceshifter": "FS",
     "roop": "FS", "facefusion": "FS", "ghost": "FS", "deepfakes": "FS",
     "celeb-synthesis": "FS", "celebsynthesis": "FS",
     # FR (Face-Reenactment)
     "face2face": "FR", "neuraltextures": "FR", "fomm": "FR", "facevid2vid": "FR",
-    "fsnet": "FR", "heygen": "FR", "lia": "FR", "tpsmm": "FR", "mcnet": "FR",
+    "fsnet": "FR", "fsrt": "FR", "heygen": "FR", "lia": "FR", "tpsmm": "FR", "mcnet": "FR",
     "mraa": "FR", "dagan": "FR", "da_gan": "FR", "hyperreenact": "FR",
     "pirender": "FR", "liveportrait": "FR", "one_shot_free_view": "FR",
     "facer2v": "FR", "vid2vid": "FR", "x2face": "FR", "icface": "FR",
     # TF (Talking-Face)
-    "wav2lip": "TF", "sadtalker": "TF", "ip-lap": "TF", "iplap": "TF",
-    "anitalker": "TF", "edtalk": "TF", "real3d-portrait": "TF",
+    "wav2lip": "TF", "sadtalker": "TF", "ip-lap": "TF", "iplap": "TF", "ip_lap": "TF",
+    "anitalker": "TF", "edtalk": "TF", "float": "TF", "real3d-portrait": "TF",
     "real3dportrait": "TF", "echomimic": "TF", "hallo": "TF",
     "musetalk": "TF", "dinet": "TF", "talklip": "TF", "video-retalking": "TF",
     "videoretalking": "TF", "geneface": "TF", "ernerf": "TF", "makelttalk": "TF",
