@@ -22,7 +22,7 @@ from typing import Dict, List, Any, Optional, Tuple
 import numpy as np
 import cv2
 import matplotlib.pyplot as plt
-from sklearn.metrics import roc_curve, roc_auc_score
+from sklearn.metrics import roc_curve, roc_auc_score, matthews_corrcoef
 
 # Ensure local 'src' directory takes priority in sys.path
 src_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -294,8 +294,10 @@ def compute_pairwise_method_metrics(
                 y_pair = np.concatenate([np.zeros(len(real_sc)), np.ones(len(g_sc))])
                 s_pair = np.concatenate([real_sc, g_sc])
                 pair_auc = float(roc_auc_score(y_pair, s_pair))
+                mcc_05 = float(matthews_corrcoef(y_pair, (s_pair >= 0.50).astype(int)))
+                mcc_bal = float(matthews_corrcoef(y_pair, (s_pair >= t_bal).astype(int)))
             else:
-                bal_05, bal_bal, pair_auc = rec_05, rec_bal, 0.0
+                bal_05, bal_bal, pair_auc, mcc_05, mcc_bal = rec_05, rec_bal, 0.0, 0.0, 0.0
 
             results[m][g] = {
                 "count": len(g_recs),
@@ -304,6 +306,8 @@ def compute_pairwise_method_metrics(
                 "recall_bal": round(rec_bal, 4),
                 "bal_acc_05": round(bal_05, 4),
                 "bal_acc_bal": round(bal_bal, 4),
+                "mcc_05": round(mcc_05, 4),
+                "mcc_bal": round(mcc_bal, 4),
                 "roc_auc_vs_real": round(pair_auc, 4),
                 "real_spec_05": round(spec_05, 4),
                 "real_spec_bal": round(spec_bal, 4),
@@ -703,25 +707,25 @@ def main():
         metrics_bal[m] = evaluate_at_threshold(test_y, test_scores[m], t_opt)
 
     # Print Table 2: Held-Out Test @ Default 0.50
-    print("\n" + "=" * 130)
+    print("\n" + "=" * 140)
     print(f"   TABLE 2: HELD-OUT TEST PERFORMANCE @ DEFAULT THRESHOLD = 0.50 (N = {len(test_y)} SAMPLES)")
-    print("=" * 130)
-    print(f"{'Forensic Detector':24s} | {'Cutoff':8s} | {'Bal Acc':8s} | {'ROC-AUC':7s} | {'PR-AUC':7s} | {'Recall(Fake)':12s} | {'Spec(Real)':10s} | {'FPR(Real)':9s} | {'Acc':7s} | {'F1':6s}")
-    print("-" * 130)
+    print("=" * 140)
+    print(f"{'Forensic Detector':24s} | {'Cutoff':8s} | {'Bal Acc':8s} | {'MCC':7s} | {'ROC-AUC':7s} | {'PR-AUC':7s} | {'Recall(Fake)':12s} | {'Spec(Real)':10s} | {'FPR(Real)':9s} | {'Acc':7s} | {'F1':6s}")
+    print("-" * 140)
     for m, d in metrics_05.items():
-        print(f"{m:24s} | {0.500:8.3f} | {d['balanced_accuracy']*100:6.2f}% | {d['roc_auc']:7.4f} | {d['pr_auc']:7.4f} | "
+        print(f"{m:24s} | {0.500:8.3f} | {d['balanced_accuracy']*100:6.2f}% | {d['mcc']:+7.4f} | {d['roc_auc']:7.4f} | {d['pr_auc']:7.4f} | "
               f"{d['recall']*100:10.2f}% | {d['specificity']*100:8.2f}% | {d['fpr_on_real']*100:7.2f}% | {d['accuracy']*100:5.2f}% | {d['f1']:6.4f}")
 
     # Print Table 3: Held-Out Test @ Frozen T*_bal
-    print("\n" + "=" * 130)
+    print("\n" + "=" * 140)
     print(f"   TABLE 3: HELD-OUT TEST PERFORMANCE @ FROZEN TRAIN-OPTIMIZED T* [{args.strategy.upper()}] (N = {len(test_y)} SAMPLES)")
-    print("=" * 130)
-    print(f"{'Forensic Detector':24s} | {'Frozen T*':9s} | {'Bal Acc':8s} | {'ROC-AUC':7s} | {'PR-AUC':7s} | {'Recall(Fake)':12s} | {'Spec(Real)':10s} | {'FPR(Real)':9s} | {'Acc':7s} | {'F1':6s}")
-    print("-" * 130)
+    print("=" * 140)
+    print(f"{'Forensic Detector':24s} | {'Frozen T*':9s} | {'Bal Acc':8s} | {'MCC':7s} | {'ROC-AUC':7s} | {'PR-AUC':7s} | {'Recall(Fake)':12s} | {'Spec(Real)':10s} | {'FPR(Real)':9s} | {'Acc':7s} | {'F1':6s}")
+    print("-" * 140)
     for m, d in metrics_bal.items():
-        print(f"{m:24s} | {d['threshold']:9.3f} | {d['balanced_accuracy']*100:6.2f}% | {d['roc_auc']:7.4f} | {d['pr_auc']:7.4f} | "
+        print(f"{m:24s} | {d['threshold']:9.3f} | {d['balanced_accuracy']*100:6.2f}% | {d['mcc']:+7.4f} | {d['roc_auc']:7.4f} | {d['pr_auc']:7.4f} | "
               f"{d['recall']*100:10.2f}% | {d['specificity']*100:8.2f}% | {d['fpr_on_real']*100:7.2f}% | {d['accuracy']*100:5.2f}% | {d['f1']:6.4f}")
-    print("=" * 130 + "\n")
+    print("=" * 140 + "\n")
 
     # Print Real Subset Specificity Breakdown (if any reals exist)
     real_subsets = sorted({r["method"] for r in test_records if not r["is_fake"]})
@@ -749,10 +753,10 @@ def main():
 
     super_cats = sorted(list(sc_metrics[model_keys[0]].keys()))
     if super_cats:
-        print("=" * 116)
-        print("   TABLE 4: HELD-OUT TEST BREAKDOWN BY SCENARIO (BALANCED ACCURACY VS REAL & ROC-AUC @ FROZEN T*)")
-        print("=" * 116)
-        hdr = f"{'Scenario':12s} | {'N_Test':6s} | " + " | ".join([f"{m[:18]:26s}" for m in model_keys])
+        print("=" * 132)
+        print("   TABLE 4: HELD-OUT TEST BREAKDOWN BY SCENARIO (BALANCED ACCURACY, MCC & ROC-AUC VS REAL @ FROZEN T*)")
+        print("=" * 132)
+        hdr = f"{'Scenario':12s} | {'N_Test':6s} | " + " | ".join([f"{m[:20]:34s}" for m in model_keys])
         print(hdr)
         print("-" * len(hdr))
         for sc in super_cats:
@@ -760,23 +764,23 @@ def main():
             cells = []
             for m in model_keys:
                 sm = sc_metrics[m][sc]
-                cells.append(f"Bal:{sm['bal_acc_bal']*100:5.1f}% Rec:{sm['recall_bal']*100:5.1f}% AUC:{sm['roc_auc_vs_real']:.3f}")
+                cells.append(f"Bal:{sm['bal_acc_bal']*100:5.1f}% MCC:{sm['mcc_bal']:+5.2f} AUC:{sm['roc_auc_vs_real']:.3f}")
             print(f"{sc:12s} | {n_sc:6d} | " + " | ".join(cells))
-        print("=" * 116 + "\n")
+        print("=" * 132 + "\n")
 
     # Table 5: Per-Method Breakdown for Champion Detector (sorted worst-to-best Bal Acc)
     has_reals = len(set(test_y)) >= 2
     champ = max(model_keys, key=lambda m: metrics_bal[m]["balanced_accuracy"] if has_reals else metrics_bal[m]["roc_auc"])
-    print("=" * 118)
+    print("=" * 136)
     print(f"   TABLE 5: PER-METHOD BREAKDOWN FOR TOP DETECTOR [{champ}] (ALL {len(method_metrics[champ])} TEST METHODS)")
-    print("=" * 118)
-    print(f"{'Method':28s} | {'Cat':6s} | {'N_Test':6s} | {'Rec@0.50':8s} | {'Rec@T*':8s} | {'BalAcc@0.50':11s} | {'BalAcc@T*':10s} | {'AUC vs Real':11s}")
-    print("-" * 118)
+    print("=" * 136)
+    print(f"{'Method':28s} | {'Cat':6s} | {'N_Test':6s} | {'Rec@0.50':8s} | {'Rec@T*':8s} | {'BalAcc@0.50':11s} | {'BalAcc@T*':10s} | {'MCC@T*':8s} | {'AUC vs Real':11s}")
+    print("-" * 136)
     for meth in sorted(method_metrics[champ].keys(), key=lambda k: method_metrics[champ][k]["bal_acc_bal"]):
         mm = method_metrics[champ][meth]
         print(f"{meth[:28]:28s} | {mm['super_category']:6s} | {mm['count']:6d} | {mm['recall_05']*100:6.2f}% | "
-              f"{mm['recall_bal']*100:6.2f}% | {mm['bal_acc_05']*100:9.2f}% | {mm['bal_acc_bal']*100:8.2f}% | {mm['roc_auc_vs_real']:11.4f}")
-    print("=" * 118 + "\n")
+              f"{mm['recall_bal']*100:6.2f}% | {mm['bal_acc_05']*100:9.2f}% | {mm['bal_acc_bal']*100:8.2f}% | {mm['mcc_bal']:+8.4f} | {mm['roc_auc_vs_real']:11.4f}")
+    print("=" * 136 + "\n")
 
     # Export CSV per-method summary across ALL models
     csv_path = os.path.join(args.output_dir, "per_method_metrics.csv")
@@ -785,14 +789,14 @@ def main():
         writer.writerow([
             "model", "method", "super_category", "test_count", "frozen_threshold",
             "recall_at_0.50", "recall_at_t_star", "real_specificity_at_0.50", "real_specificity_at_t_star",
-            "bal_acc_at_0.50", "bal_acc_at_t_star", "roc_auc_vs_real"
+            "bal_acc_at_0.50", "bal_acc_at_t_star", "mcc_at_0.50", "mcc_at_t_star", "roc_auc_vs_real"
         ])
         for m in model_keys:
             for meth, mm in sorted(method_metrics[m].items()):
                 writer.writerow([
                     m, meth, mm["super_category"], mm["count"], train_thresholds[m],
                     mm["recall_05"], mm["recall_bal"], mm["real_spec_05"], mm["real_spec_bal"],
-                    mm["bal_acc_05"], mm["bal_acc_bal"], mm["roc_auc_vs_real"]
+                    mm["bal_acc_05"], mm["bal_acc_bal"], mm["mcc_05"], mm["mcc_bal"], mm["roc_auc_vs_real"]
                 ])
 
     # Export Dashboard & Full JSON Summary

@@ -284,6 +284,7 @@ def main():
                 "learned_threshold": learned_t,
                 "accuracy": test_m["accuracy"],
                 "balanced_accuracy": test_m["balanced_accuracy"],
+                "mcc": test_m.get("mcc", 0.0),
                 "recall": test_m["recall"],
                 "precision": test_m["precision"],
                 "fpr_on_real": test_m["fpr_on_real"],
@@ -293,15 +294,15 @@ def main():
 
     # Print Comparison Tables per Model
     for m in models:
-        print("="*128)
+        print("="*138)
         print(f"   HELD-OUT TEST EVALUATION ACROSS THRESHOLD STRATEGIES: {m.upper()}")
-        print("="*128)
-        print(f"{'Strategy / Objective':28s} | {'Learned T*':10s} | {'Recall':7s} | {'FPR (Real)':10s} | {'Accuracy':8s} | {'Bal Acc':8s} | {'Precision':9s} | {'F1':7s}")
-        print("-" * 128)
+        print("="*138)
+        print(f"{'Strategy / Objective':28s} | {'Learned T*':10s} | {'Recall':7s} | {'FPR (Real)':10s} | {'Accuracy':8s} | {'Bal Acc':8s} | {'MCC':7s} | {'Precision':9s} | {'F1':7s}")
+        print("-" * 138)
         for r in all_comparison[m]:
             highlight = " <-- OPTIMAL TARGET" if "Bi-Criterion" in r["strategy_label"] or "Recall >= 90%" in r["strategy_label"] else ""
-            print(f"{r['strategy_label']:28s} | {r['learned_threshold']:10.3f} | {r['recall']*100:5.2f}% | {r['fpr_on_real']*100:8.2f}% | {r['accuracy']*100:6.2f}% | {r['balanced_accuracy']*100:6.2f}% | {r['precision']*100:7.2f}% | {r['f1']:7.4f}{highlight}")
-        print("="*128 + "\n")
+            print(f"{r['strategy_label']:28s} | {r['learned_threshold']:10.3f} | {r['recall']*100:5.2f}% | {r['fpr_on_real']*100:8.2f}% | {r['accuracy']*100:6.2f}% | {r['balanced_accuracy']*100:6.2f}% | {r['mcc']:+7.4f} | {r['precision']*100:7.2f}% | {r['f1']:7.4f}{highlight}")
+        print("="*138 + "\n")
 
     # Plot chart for top model (GenD CLIP-L or GenD PE-L)
     top_model = "GenD (CLIP-L)" if "GenD (CLIP-L)" in all_comparison else models[0]

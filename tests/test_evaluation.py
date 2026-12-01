@@ -16,6 +16,7 @@ def test_forensic_metrics_perfect_classifier():
     assert metrics["precision"] == 1.0
     assert metrics["recall"] == 1.0
     assert metrics["f1"] == 1.0
+    assert metrics["mcc"] == 1.0
 
 def test_score_aggregation():
     scores = [0.1, 0.1, 0.2, 0.2, 0.9]  # 4 real frames, 1 spurious high frame
@@ -80,5 +81,6 @@ def test_forensic_metrics_with_confusion_matrix():
     assert fn == 0
     fpr = fp / (fp + tn)
     assert abs(fpr - 0.3333) < 1e-2
+    assert 0.60 < metrics["mcc"] < 0.70
 
 
