@@ -84,3 +84,49 @@ def test_forensic_metrics_with_confusion_matrix():
     assert 0.60 < metrics["mcc"] < 0.70
 
 
+
+
+def test_prior_weighted_youden_10_90_and_dual_view_metrics():
+    from pipeline.evaluation.forensic_metrics import (
+        find_threshold_by_strategy,
+        compute_dual_view_metrics,
+        evaluate_locked_strategies,
+    )
+
+    # Skewed 90% Fake / 10% Real dataset: 10 Real, 90 Fake
+    y_calib = [0] * 10 + [1] * 90
+    # 1 real has false alarm score 0.75; 70 fakes >= 0.85, 20 fakes in [0.55, 0.70]
+    sc_calib = [0.10] * 9 + [0.75] + [0.60] * 20 + [0.90] * 70
+
+    t_youden, _ = find_threshold_by_strategy(y_calib, sc_calib, strategy="youden")
+    t_10_90, desc_10_90 = find_threshold_by_strategy(y_calib, sc_calib, strategy="prior_10_90", rw_pos_prior=0.10)
+    assert "10:90" in desc_10_90
+    # 10:90 heavily penalizes FPR so chooses threshold above the 0.75 false alarm
+    assert t_10_90 > 0.75
+
+    # Verify dual-view importance weighting at T=0.50 on 90% Fake / 10% Real split
+    # At T=0.50: TP=90, FP=1, FN=0, TN=9 -> TPR=1.0, FPR=0.10, TNR=0.90
+    # Raw precision = 90 / 91 = 0.9890
+    # Under 10:90 shift: w_pos = 0.10/0.90 = 1/9, w_neg = 0.90/0.10 = 9
+    # Weighted TP = 90*(1/9)=10, Weighted FP = 1*9=9 -> RW_Precision = 10/(10+9) = 0.5263
+    dv = compute_dual_view_metrics(y_calib, sc_calib, threshold=0.50, rw_pos_prior=0.10)
+    assert abs(dv["precision"] - (90 / 91)) < 1e-3
+    assert abs(dv["rw_precision"] - (10 / 19)) < 1e-3
+    assert dv["balanced_accuracy"] == 0.95
+    assert 0.0 <= dv["rw_f1"] <= 1.0
+    assert -1.0 <= dv["rw_mcc"] <= 1.0
+    assert 0.0 <= dv["rw_pr_auc"] <= 1.0
+
+    # Verify strict locking across splits (no re-tuning on eval split)
+    y_eval = [0, 0, 1, 1]
+    sc_eval = [0.2, 0.8, 0.6, 0.9]
+    res, locked = evaluate_locked_strategies(
+        calib_y=y_calib,
+        calib_scores_by_model={"GenD (CLIP-L)": sc_calib},
+        eval_y=y_eval,
+        eval_scores_by_model={"GenD (CLIP-L)": sc_eval},
+        rw_pos_prior=0.10,
+    )
+    assert len(res["GenD (CLIP-L)"]) == 9
+    assert locked["GenD (CLIP-L)"]["prior_10_90"] == t_10_90
+    assert locked["GenD (CLIP-L)"]["youden"] == t_youden

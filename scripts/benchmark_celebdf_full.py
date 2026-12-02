@@ -42,7 +42,13 @@ from pipeline.forensics.sbi_detector import SBIEfficientNetDetector
 from pipeline.forensics.clip_detector import GenDCLIPDetector
 from pipeline.forensics.pe_detector import GenDPEDetector
 from pipeline.forensics.dinov3_detector import GenDDINOv3Detector
-from pipeline.evaluation.forensic_metrics import compute_forensic_metrics
+from pipeline.evaluation.forensic_metrics import (
+    CALIBRATION_STRATEGIES,
+    find_threshold_by_strategy,
+    compute_dual_view_metrics,
+    evaluate_locked_strategies,
+    print_dual_view_tables,
+)
 from pipeline.utils.logging import get_logger
 
 logger = get_logger("benchmark_celebdf_full")
@@ -77,109 +83,24 @@ def find_optimal_threshold_on_train(
     scores: List[float],
     strategy: str = "youden",
     target_recall: float = 0.98,
-    beta: float = 2.0
+    beta: float = 2.0,
+    rw_pos_prior: float = 0.10,
 ) -> float:
-    """
-    Optimize threshold strictly on the Training/Calibration split based on objective:
-      - 'recall_98' / 'recall_95': Maximum threshold satisfying Recall >= target (lowest FPR).
-      - 'f2': Maximizes F2 score (Recall weighted 4x over Precision).
-      - 'youden': Maximizes TPR - FPR (Balanced Accuracy).
-      - 'raw_acc': Maximizes raw accuracy.
-    """
-    if len(set(y_true)) < 2:
-        return 0.50
-
-    fpr, tpr, thresholds = roc_curve(y_true, scores)
-    y_arr = np.array(y_true)
-    sc_arr = np.array(scores)
-
-    if strategy.startswith("recall_"):
-        t_target = 0.98 if strategy == "recall_98" else (
-            0.95 if strategy == "recall_95" else (
-                0.92 if strategy == "recall_92" else (
-                    0.90 if strategy == "recall_90" else target_recall
-                )
-            )
-        )
-        valid_indices = np.where(tpr >= t_target)[0]
-        if len(valid_indices) > 0:
-            # First valid index gives highest threshold (lowest FPR) since thresholds descend
-            best_idx = valid_indices[0]
-            opt_t = float(thresholds[best_idx])
-        else:
-            best_idx = int(np.argmax(tpr - fpr))
-            opt_t = float(thresholds[best_idx])
-
-    elif strategy in ["target_90_75", "bi_criterion", "neyman_pearson"]:
-        # Bi-criterion: Recall >= 90% and Specificity >= 75% (FPR <= 25%)
-        valid_indices = np.where((tpr >= 0.90) & (fpr <= 0.25))[0]
-        if len(valid_indices) > 0:
-            best_idx = valid_indices[np.argmax(tpr[valid_indices] - fpr[valid_indices])]
-            opt_t = float(thresholds[best_idx])
-        else:
-            dists = np.sqrt((fpr - 0.15) ** 2 + (tpr - 0.92) ** 2)
-            best_idx = int(np.argmin(dists))
-            opt_t = float(thresholds[best_idx])
-
-    elif strategy in ["youden_w60", "weighted_youden"]:
-        w = 0.60
-        j_w = w * tpr - (1 - w) * fpr
-        best_idx = int(np.argmax(j_w))
-        opt_t = float(thresholds[best_idx])
-
-    elif strategy in ["f2", "f_beta"]:
-        b2 = beta ** 2
-        best_f = -1.0
-        best_t = 0.50
-        cand_thresh = [t for t in thresholds if 0.05 <= t <= 0.98]
-        for t in (cand_thresh or [0.50]):
-            preds = (sc_arr >= t).astype(int)
-            tp = np.sum((preds == 1) & (y_arr == 1))
-            fp = np.sum((preds == 1) & (y_arr == 0))
-            fn = np.sum((preds == 0) & (y_arr == 1))
-            prec = tp / max(1, tp + fp)
-            rec = tp / max(1, tp + fn)
-            denom = b2 * prec + rec
-            f_val = (1 + b2) * (prec * rec) / denom if denom > 0 else 0.0
-            if f_val > best_f:
-                best_f = f_val
-                best_t = t
-        opt_t = float(best_t)
-
-    elif strategy in ["raw_acc", "accuracy"]:
-        best_acc = -1.0
-        best_t = 0.50
-        cand_thresh = [t for t in thresholds if 0.05 <= t <= 0.98]
-        for t in (cand_thresh or [0.50]):
-            acc = np.mean((sc_arr >= t).astype(int) == y_arr)
-            if acc > best_acc:
-                best_acc = acc
-                best_t = t
-        opt_t = float(best_t)
-
-    else:  # youden
-        j_scores = tpr - fpr
-        best_idx = int(np.argmax(j_scores))
-        opt_t = float(thresholds[best_idx])
-
-    return round(max(0.05, min(0.96, opt_t)), 4)
+    """Delegate threshold calibration strictly on Train split to shared evaluator."""
+    opt_t, _ = find_threshold_by_strategy(
+        y_true, scores, strategy=strategy, target_recall=target_recall, beta=beta, rw_pos_prior=rw_pos_prior
+    )
+    return opt_t
 
 
-def evaluate_at_threshold(y_true: List[int], scores: List[float], threshold: float) -> Dict[str, Any]:
-    """Compute comprehensive metrics including Balanced Accuracy at a fixed threshold."""
-    m_dict = compute_forensic_metrics(y_true, scores, threshold=threshold)
-    cm = m_dict.get("confusion_matrix", [[0, 0], [0, 0]])
-    tn, fp = cm[0][0], cm[0][1]
-    fn, tp = cm[1][0], cm[1][1]
-    fpr = fp / max(1, (fp + tn))
-    tpr = tp / max(1, (tp + fn))
-    tnr = tn / max(1, (tn + fp))
-    bal_acc = 0.5 * (tpr + tnr)
-    m_dict["fpr_on_real"] = round(float(fpr), 4)
-    m_dict["specificity"] = round(float(tnr), 4)
-    m_dict["balanced_accuracy"] = round(float(bal_acc), 4)
-    m_dict["threshold"] = round(float(threshold), 4)
-    return m_dict
+def evaluate_at_threshold(
+    y_true: List[int],
+    scores: List[float],
+    threshold: float,
+    rw_pos_prior: float = 0.10,
+) -> Dict[str, Any]:
+    """Compute both Raw Benchmark metrics and Real-World Prior-Adjusted metrics."""
+    return compute_dual_view_metrics(y_true, scores, threshold=threshold, rw_pos_prior=rw_pos_prior)
 
 
 def discover_celebdf_root(data_dir: str) -> str:
@@ -394,8 +315,10 @@ def main():
     parser.add_argument("--max-videos", type=int, default=0, help="0 = exhaust ALL videos (default); >0 caps total videos for quick debug.")
     parser.add_argument("--with-arcface", action="store_true", help="Also run Stage 2 ArcFace embedding extraction on every frame.")
     parser.add_argument("--strategy", type=str, default="recall_90",
-                        choices=["recall_90", "recall_92", "recall_95", "recall_98", "target_90_75", "youden_w60", "f2", "youden", "raw_acc"],
+                        choices=["recall_90", "recall_92", "recall_95", "recall_98", "target_90_75", "youden_w60", "prior_10_90", "f2", "youden", "raw_acc"],
                         help="Threshold calibration strategy on train split (default: recall_90).")
+    parser.add_argument("--rw-pos-prior", type=float, default=0.10,
+                        help="Real-world Fake prior for importance-weighted metrics (default: 0.10 = 10%% Fake / 90%% Real).")
     parser.add_argument("--target-recall", type=float, default=0.90,
                         help="Target recall constraint if strategy is recall_target (default: 0.90).")
     parser.add_argument("--output-dir", type=str, default="/kaggle/working/results/celebdf_full_benchmark", help="Output directory.")
@@ -563,12 +486,23 @@ def main():
 
     for m in model_keys:
         t_opt = find_optimal_threshold_on_train(
-            train_y, train_scores[m], strategy=args.strategy, target_recall=args.target_recall
+            train_y, train_scores[m], strategy=args.strategy, target_recall=args.target_recall, rw_pos_prior=args.rw_pos_prior
         )
         train_thresholds[m] = t_opt
-        train_metrics_cal[m] = evaluate_at_threshold(train_y, train_scores[m], t_opt)
-        test_metrics_05[m] = evaluate_at_threshold(test_y, test_scores[m], 0.50)
-        test_metrics_cal[m] = evaluate_at_threshold(test_y, test_scores[m], t_opt)
+        train_metrics_cal[m] = evaluate_at_threshold(train_y, train_scores[m], t_opt, rw_pos_prior=args.rw_pos_prior)
+        test_metrics_05[m] = evaluate_at_threshold(test_y, test_scores[m], 0.50, rw_pos_prior=args.rw_pos_prior)
+        test_metrics_cal[m] = evaluate_at_threshold(test_y, test_scores[m], t_opt, rw_pos_prior=args.rw_pos_prior)
+
+    # Multi-strategy dual-view tables (Raw + 10:90 Real-World Importance-Weighted)
+    dual_view_results, _ = evaluate_locked_strategies(
+        calib_y=train_y,
+        calib_scores_by_model=train_scores,
+        eval_y=test_y,
+        eval_scores_by_model=test_scores,
+        rw_pos_prior=args.rw_pos_prior,
+        strategies=CALIBRATION_STRATEGIES,
+    )
+    print_dual_view_tables("CELEB-DF v2 HELD-OUT TEST (FROZEN TRAIN T*)", dual_view_results, rw_pos_prior=args.rw_pos_prior)
 
     # Print Tables
     print("\n" + "="*138)
@@ -636,7 +570,9 @@ def main():
             "split_mode": args.split_mode,
             "train_videos": len(train_records),
             "test_videos": len(test_records),
+            "rw_pos_prior": args.rw_pos_prior,
             "learned_train_thresholds": train_thresholds,
+            "dual_view_strategy_comparison": dual_view_results,
             "train_metrics_calibrated": train_metrics_cal,
             "test_metrics_default_0_50": test_metrics_05,
             "test_metrics_train_calibrated": test_metrics_cal,
