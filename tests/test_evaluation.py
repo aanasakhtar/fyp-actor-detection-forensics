@@ -130,3 +130,27 @@ def test_prior_weighted_youden_10_90_and_dual_view_metrics():
     assert len(res["GenD (CLIP-L)"]) == 9
     assert locked["GenD (CLIP-L)"]["prior_10_90"] == t_10_90
     assert locked["GenD (CLIP-L)"]["youden"] == t_youden
+
+
+def test_quality_weighted_aggregation():
+    import numpy as np
+    from pipeline.evaluation.detection_metrics import (
+        compute_frame_quality_weight,
+        aggregate_quality_weighted_scores,
+    )
+
+    # Blurry flat patch vs sharp textured patch
+    blurry = np.full((120, 120, 3), 128, dtype=np.uint8)
+    sharp = np.random.RandomState(42).randint(0, 255, (120, 120, 3), dtype=np.uint8)
+    bbox = np.array([10.0, 10.0, 110.0, 110.0], dtype=np.float32)
+    kps = np.array([[35, 40], [85, 40], [60, 65], [40, 90], [80, 90]], dtype=np.float32)
+
+    q_blur = compute_frame_quality_weight(blurry, bbox, confidence=0.55, landmarks_5=kps)
+    q_sharp = compute_frame_quality_weight(sharp, bbox, confidence=0.92, landmarks_5=kps)
+    assert q_sharp > q_blur
+
+    # High-quality frames predicting authentic (0.1) outweigh noisy blurry false-alarm frame (0.85)
+    scores = [0.10, 0.12, 0.11, 0.85, 0.14, 0.13]
+    weights = [1.0, 1.0, 1.0, 0.05, 1.0, 1.0]
+    agg = aggregate_quality_weighted_scores(scores, weights, trim_ratio=0.15)
+    assert agg < 0.15

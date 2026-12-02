@@ -34,7 +34,11 @@ from pipeline.data.video_reader import VideoReader, SampledFrame
 from pipeline.detection.scrfd_detector import SCRFDDetector
 from pipeline.detection.detection_utils import FaceDetection
 from pipeline.preprocessing.face_alignment import align_face_gend
-from pipeline.preprocessing.face_cropping import crop_context_face
+from pipeline.preprocessing.face_cropping import crop_context_face, extract_tta_face_views
+from pipeline.evaluation.detection_metrics import (
+    compute_frame_quality_weight,
+    aggregate_quality_weighted_scores,
+)
 from pipeline.forensics.vit_detector import ViTDeepfakeDetector
 from pipeline.forensics.sbi_detector import SBIEfficientNetDetector
 from pipeline.forensics.clip_detector import GenDCLIPDetector
@@ -422,6 +426,8 @@ def main():
     parser.add_argument("--seed", type=int, default=42, help="Random seed for deterministic sampling & splitting.")
     parser.add_argument("--output-dir", type=str, default="", help="Output directory for results, checkpoints & dashboard.")
     parser.add_argument("--dry-run-inventory", action="store_true", help="Print discovered & sampled method inventory and exit without GPU inference.")
+    parser.add_argument("--tta-quality-gate", action="store_true",
+                        help="Enable 4-view Test-Time Augmentation (TTA) + quality-weighted aggregation (down-weights blurry/low-res frames).")
     parser.add_argument("--recalibrate-only", action="store_true", help="Skip GPU inference and recompute tables/charts from existing checkpoint.jsonl.")
     parser.add_argument("--hf-token", type=str, default=None, help="Optional Hugging Face token.")
     args = parser.parse_args()
@@ -559,11 +565,14 @@ def main():
             for b_start in range(0, len(pending), batch_size):
                 batch_items = pending[b_start:b_start + batch_size]
                 batch_crops: Dict[str, List[np.ndarray]] = {m: [] for m in model_keys}
-                batch_meta: List[Tuple[str, MultiMethodSample, Dict[str, int]]] = []
+                # Per-sample metadata: (split_name, sample, crop_counts, frame_specs)
+                # frame_specs[m] = list of (num_views, quality_weight) per frame
+                batch_meta: List[Tuple[str, MultiMethodSample, Dict[str, int], Dict[str, List[Tuple[int, float]]]]] = []
 
                 for split_name, sample in batch_items:
                     frames = extract_sample_frames(sample, max_frames=args.max_frames)
                     crop_counts = {m: 0 for m in model_keys}
+                    frame_specs: Dict[str, List[Tuple[int, float]]] = {m: [] for m in model_keys}
                     allow_raw = sample.media_type in {"frames", "image"}
 
                     sample_got_face = False
@@ -575,24 +584,47 @@ def main():
                             continue
                         sample_got_face = True
 
+                        q_wt = (
+                            compute_frame_quality_weight(
+                                f.image_bgr, primary.bbox, primary.confidence, primary.landmarks_5
+                            )
+                            if args.tta_quality_gate else 1.0
+                        )
+
                         for m_name, model in forensic_models.items():
                             t_sz = model.get_target_size() if hasattr(model, "get_target_size") else (224, 224)
-                            if "vit" in m_name.lower():
-                                c = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=1.20, target_size=t_sz)
-                            elif "efficientnet" in m_name.lower() or "sbi" in m_name.lower():
-                                c = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=1.15, target_size=t_sz)
+                            is_vit = "vit" in m_name.lower()
+                            is_sbi = "efficientnet" in m_name.lower() or "sbi" in m_name.lower()
+                            base_scale = 1.20 if is_vit else (1.15 if is_sbi else 1.30)
+                            use_align = not (is_vit or is_sbi)
+
+                            if args.tta_quality_gate:
+                                views = extract_tta_face_views(
+                                    f.image_bgr,
+                                    primary.bbox,
+                                    primary.landmarks_5,
+                                    target_size=t_sz,
+                                    base_scale=base_scale,
+                                    use_alignment=use_align,
+                                )
                             else:
-                                c = align_face_gend(f.image_bgr, primary.landmarks_5, target_size=t_sz, scale=1.30)
-                                if c is None:
-                                    c = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=1.30, target_size=t_sz)
-                            if c is not None:
-                                batch_crops[m_name].append(c)
-                                crop_counts[m_name] += 1
+                                if use_align:
+                                    c = align_face_gend(f.image_bgr, primary.landmarks_5, target_size=t_sz, scale=base_scale)
+                                    if c is None:
+                                        c = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=base_scale, target_size=t_sz)
+                                else:
+                                    c = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=base_scale, target_size=t_sz)
+                                views = [c] if c is not None else []
+
+                            if views:
+                                batch_crops[m_name].extend(views)
+                                crop_counts[m_name] += len(views)
+                                frame_specs[m_name].append((len(views), q_wt))
 
                     samples_processed += 1
                     if sample_got_face:
                         faces_detected += 1
-                    batch_meta.append((split_name, sample, crop_counts))
+                    batch_meta.append((split_name, sample, crop_counts, frame_specs))
 
                 # Batched GPU Stage 3 forward pass
                 batch_preds: Dict[str, List[float]] = {}
@@ -601,15 +633,31 @@ def main():
                     batch_preds[m_name] = model.predict_crops(crops, batch_size=64) if crops else []
 
                 cursors = {m: 0 for m in model_keys}
-                for split_name, sample, crop_counts in batch_meta:
+                for split_name, sample, crop_counts, frame_specs in batch_meta:
                     existing_scores = completed_map.get(sample.sample_id, {}).get("scores", {})
                     vid_scores = dict(existing_scores)
 
                     for m_name, model in forensic_models.items():
                         cnt = crop_counts[m_name]
-                        f_scores = batch_preds[m_name][cursors[m_name]:cursors[m_name] + cnt]
+                        raw_preds = batch_preds[m_name][cursors[m_name]:cursors[m_name] + cnt]
                         cursors[m_name] += cnt
-                        vid_scores[m_name] = round(float(model.aggregate_scores(f_scores)), 5) if f_scores else 0.0
+                        if not raw_preds:
+                            vid_scores[m_name] = 0.0
+                        elif args.tta_quality_gate:
+                            f_scores, f_weights = [], []
+                            p_cur = 0
+                            for n_views, q_wt in frame_specs[m_name]:
+                                v_sc = raw_preds[p_cur:p_cur + n_views]
+                                p_cur += n_views
+                                if v_sc:
+                                    f_scores.append(float(np.mean(v_sc)))
+                                    f_weights.append(q_wt)
+                            vid_scores[m_name] = round(
+                                float(aggregate_quality_weighted_scores(f_scores, f_weights, trim_ratio=0.15)),
+                                5,
+                            )
+                        else:
+                            vid_scores[m_name] = round(float(model.aggregate_scores(raw_preds)), 5)
 
                     record = {
                         "split": split_name,
