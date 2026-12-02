@@ -1,0 +1,5 @@
+pg8000
+yt-dlp
+apify-client
+requests
+pytest

@@ -1,0 +1,8 @@
+# One public video URL per line (Instagram reel/post, Facebook video/reel, or YouTube).
+# Use full facebook.com links (fb.watch short links are not supported). Lines starting with # are ignored. The platform is detected from the link.
+# This is the "prepared list of known public videos" from the SRS risk plan (R2),
+# because yt-dlp cannot search or list posts on Instagram or Facebook.
+#
+# https://www.instagram.com/reel/XXXXXXXXXXX/
+# https://www.facebook.com/reel/1234567890123456
+# https://www.facebook.com/SomePage/videos/1234567890123456
