@@ -117,3 +117,15 @@ def test_df40_mixed_media_and_external_reals(tmp_path):
     tr, te = MultiMethodDatasetLoader.get_train_test_splits(sampled, train_ratio=0.70, seed=123)
     assert any(s.method == "Midjourney" for s in tr)
     assert any(s.method == "Midjourney" for s in te)
+
+
+def test_samplevids_ai_and_real_folders(tmp_path):
+    root = tmp_path / "samplevids_fyp"
+    for i in range(4):
+        _touch(str(root / "ai" / f"yt_ai_{i}.mp4"))
+    for i in range(3):
+        _touch(str(root / "real" / f"yt_real_{i}.mp4"))
+
+    loader = MultiMethodDatasetLoader(str(root), dataset_type="auto")
+    assert sum(1 for s in loader.samples if s.is_fake and s.method == "ai") == 4
+    assert sum(1 for s in loader.samples if not s.is_fake and s.method == "real") == 3
