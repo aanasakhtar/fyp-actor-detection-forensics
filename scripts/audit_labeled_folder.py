@@ -127,6 +127,27 @@ def save_review_sheet(flagged_items: List[Dict[str, Any]], save_path: str, max_r
     plt.close(fig)
 
 
+def _discover_dir(data_dir: str) -> str:
+    if data_dir and os.path.exists(data_dir):
+        return data_dir
+    if os.path.exists("/kaggle/input"):
+        hits = glob.glob("/kaggle/input/**/samplevids*", recursive=True) + glob.glob("/kaggle/input/*/samplevids*")
+        if hits:
+            logger.info(f"Auto-discovered directory: {hits[0]}")
+            return hits[0]
+    return data_dir
+
+
+def _reconstruct_url(stem: str, csv_row: Dict[str, str]) -> str:
+    url = csv_row.get("url", "")
+    if url:
+        return url
+    if stem.startswith("YouTube_") and len(stem) > 8:
+        vid_id = stem.split("YouTube_", 1)[1]
+        return f"https://www.youtube.com/watch?v={vid_id}"
+    return ""
+
+
 def main():
     parser = argparse.ArgumentParser(description="Audit custom Real/AI folder + metadata.csv and flag possible mixed labels.")
     parser.add_argument("--data-dir", type=str, required=True, help="Root folder containing real/ and ai/ (e.g. /tmp/samplevids_fyp).")
@@ -159,6 +180,7 @@ def main():
                 clip_thresh, _ = find_threshold_by_strategy(y_tr, [r["scores"]["GenD (CLIP-L)"] for r in tr_recs], "youden")
             logger.info(f"Locked thresholds from {args.calib_checkpoint}: PE-L={pe_thresh:.3f}, CLIP-L={clip_thresh:.3f}")
 
+    args.data_dir = _discover_dir(args.data_dir)
     loader = MultiMethodDatasetLoader(data_root=args.data_dir, dataset_type="auto")
     if not loader.samples:
         logger.error(f"No media found under '{args.data_dir}'.")
@@ -191,11 +213,13 @@ def main():
         model_crops: Dict[str, List[np.ndarray]] = {m: [] for m in models}
         frame_specs: Dict[str, List[Tuple[int, float]]] = {m: [] for m in models}
         thumbs_rgb: List[np.ndarray] = []
+        detected_frames = 0
 
         for f in frames:
             dets = detector.detect_frame(f.image_bgr, f.frame_index, f.timestamp_sec)
             if not dets:
                 continue
+            detected_frames += 1
             primary = max(dets, key=lambda d: (d.bbox[2] - d.bbox[0]) * (d.bbox[3] - d.bbox[1]))
             if len(thumbs_rgb) < 3:
                 crop_vis = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=1.35, target_size=(224, 224))
@@ -242,7 +266,9 @@ def main():
         reasons = []
         if csv_lbl is not None and csv_lbl != folder_lbl:
             reasons.append(f"CSV({csv_lbl})!=Folder({folder_lbl})")
-        if not s.is_fake and n_votes == 2:
+        if detected_frames == 0:
+            reasons.append(f"NO FACE DETECTED (0/{len(frames)} frames)")
+        elif not s.is_fake and n_votes == 2:
             reasons.append("Folder=REAL but BOTH models say AI")
         elif not s.is_fake and n_votes == 1:
             reasons.append("Folder=REAL, 1 model suspects AI")
@@ -256,6 +282,8 @@ def main():
             "folder_label": folder_lbl,
             "is_fake_folder": int(s.is_fake),
             "csv_label": csv_lbl or "",
+            "detected_frames": detected_frames,
+            "sampled_frames": len(frames),
             "pe_score": pe_sc,
             "clip_score": clip_sc,
             "vit_score": scores.get("ViT", None),
@@ -263,7 +291,7 @@ def main():
             "needs_review": bool(reasons),
             "flag_reason": "; ".join(reasons),
             "title": csv_row.get("title", "")[:80],
-            "url": csv_row.get("url", ""),
+            "url": _reconstruct_url(stem, csv_row),
             "thumbs_rgb": thumbs_rgb,
         }
         rows.append(rec)
@@ -296,9 +324,9 @@ def main():
     csv_out = os.path.join(args.output_dir, "audit_results.csv")
     with open(csv_out, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["filename", "folder_label", "csv_label", "pe_score", "clip_score", "vit_score", "model_votes_ai", "needs_review", "flag_reason", "title", "url"])
+        w.writerow(["filename", "folder_label", "csv_label", "detected_frames", "sampled_frames", "pe_score", "clip_score", "vit_score", "model_votes_ai", "needs_review", "flag_reason", "title", "url"])
         for r in rows:
-            w.writerow([r["filename"], r["folder_label"], r["csv_label"], r["pe_score"], r["clip_score"], r["vit_score"], r["model_votes_ai"], r["needs_review"], r["flag_reason"], r["title"], r["url"]])
+            w.writerow([r["filename"], r["folder_label"], r["csv_label"], r["detected_frames"], r["sampled_frames"], r["pe_score"], r["clip_score"], r["vit_score"], r["model_votes_ai"], r["needs_review"], r["flag_reason"], r["title"], r["url"]])
 
     sheet_out = os.path.join(args.output_dir, "label_review_sheet.png")
     save_review_sheet(flagged, sheet_out)
