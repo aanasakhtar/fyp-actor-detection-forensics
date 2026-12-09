@@ -44,6 +44,11 @@ from pipeline.forensics.sbi_detector import SBIEfficientNetDetector
 from pipeline.forensics.clip_detector import GenDCLIPDetector
 from pipeline.forensics.pe_detector import GenDPEDetector
 from pipeline.forensics.dinov3_detector import GenDDINOv3Detector
+from pipeline.forensics.skyra_detector import (
+    SkyraVideoDetector,
+    SKYRA_RL_MODEL_ID,
+    SKYRA_SFT_MODEL_ID,
+)
 from pipeline.evaluation.forensic_metrics import (
     CALIBRATION_STRATEGIES,
     find_threshold_by_strategy,
@@ -56,7 +61,13 @@ from pipeline.utils.logging import get_logger
 logger = get_logger("benchmark_multi_method")
 
 
-def init_forensic_models(model_names: List[str]) -> Dict[str, Any]:
+def init_forensic_models(
+    model_names: List[str],
+    skyra_backend: str = "transformers",
+    skyra_4bit: bool = False,
+    skyra_frames: int = 16,
+    skyra_max_tokens: int = 1024,
+) -> Dict[str, Any]:
     """Instantiate requested forensic detection models."""
     models = {}
     for name in model_names:
@@ -72,6 +83,22 @@ def init_forensic_models(model_names: List[str]) -> Dict[str, Any]:
                 models["GenD (CLIP-L)"] = GenDCLIPDetector()
             elif key in ["gend-dinov3", "dinov3"]:
                 models["GenD (DINOv3-L)"] = GenDDINOv3Detector()
+            elif key in ["skyra", "skyra-rl"]:
+                models["Skyra-RL"] = SkyraVideoDetector(
+                    model_id=SKYRA_RL_MODEL_ID,
+                    backend=skyra_backend,
+                    load_in_4bit=skyra_4bit,
+                    num_frames=skyra_frames,
+                    max_new_tokens=skyra_max_tokens,
+                )
+            elif key == "skyra-sft":
+                models["Skyra-SFT"] = SkyraVideoDetector(
+                    model_id=SKYRA_SFT_MODEL_ID,
+                    backend=skyra_backend,
+                    load_in_4bit=skyra_4bit,
+                    num_frames=skyra_frames,
+                    max_new_tokens=skyra_max_tokens,
+                )
             else:
                 logger.warning(f"Unknown forensic model '{name}'. Skipping.")
         except Exception as e:
@@ -412,12 +439,23 @@ def main():
     parser.add_argument("--sample-by", type=str, default="method", choices=["method", "super_category"],
                         help="Sampling unit: 'method' (each generator folder) or 'super_category' (FS/FR/TF/EFS/FE).")
     parser.add_argument("--max-reals", type=int, default=0, help="Max real videos to keep (0 = keep ALL reals in pipeline, default).")
-    parser.add_argument("--models", nargs="+", default=["pe", "clip", "vit"], help="Models to evaluate (pe, clip, vit, efficientnet-b4, dinov3).")
+    parser.add_argument("--models", nargs="+", default=["pe", "clip", "vit"],
+                        help="Models to evaluate (pe, clip, vit, efficientnet-b4, dinov3, skyra, skyra-rl, skyra-sft).")
     parser.add_argument("--strategy", type=str, default="youden",
                         choices=["youden", "youden_w60", "prior_10_90", "target_90_75", "recall_90", "recall_92", "recall_95", "recall_98", "f2"],
                         help="Primary threshold optimization strategy (default: 'youden' = max Balanced Accuracy).")
     parser.add_argument("--calib-checkpoint", type=str, default="",
                         help="Optional external calibration checkpoint (e.g. Celeb-DF v2 celebdf_full_checkpoint.jsonl) to lock T* strictly from its 'train' split without re-tuning.")
+    parser.add_argument("--test-only", action="store_true",
+                        help="Evaluate ONLY the held-out test split (useful for heavy MLLM classifiers like Skyra on exact benchmark splits).")
+    parser.add_argument("--skyra-backend", type=str, default="transformers", choices=["transformers", "vllm"],
+                        help="Inference backend for Skyra MLLM models (default: transformers).")
+    parser.add_argument("--skyra-4bit", action="store_true",
+                        help="Load Skyra in 4-bit NF4 quantization for single 15-16 GB GPU (T4/P100).")
+    parser.add_argument("--skyra-frames", type=int, default=16,
+                        help="Uniform frames extracted per video for Skyra (official default: 16).")
+    parser.add_argument("--skyra-max-tokens", type=int, default=1024,
+                        help="Max generated tokens per video for Skyra CoT reasoning + verdict (default: 1024).")
     parser.add_argument("--rw-pos-prior", type=float, default=0.10,
                         help="Real-world Fake prior for importance-weighted metrics (default: 0.10 = 10%% Fake / 90%% Real).")
     parser.add_argument("--train-ratio", type=float, default=0.70, help="Calibration/Train split proportion (default: 0.70).")
@@ -541,14 +579,26 @@ def main():
         model_keys = list(next(iter(completed_map.values()))["scores"].keys())
         logger.info(f"Recalibrate-only mode: loaded {len(completed_map)} cached records for models {model_keys}.")
     else:
-        detector = SCRFDDetector(conf_threshold=0.50)
-        forensic_models = init_forensic_models(args.models)
+        forensic_models = init_forensic_models(
+            args.models,
+            skyra_backend=args.skyra_backend,
+            skyra_4bit=args.skyra_4bit,
+            skyra_frames=args.skyra_frames,
+            skyra_max_tokens=args.skyra_max_tokens,
+        )
         if not forensic_models:
             logger.error("No forensic models could be loaded. Exiting.")
             return
         model_keys = list(forensic_models.keys())
+        face_models = {k: v for k, v in forensic_models.items() if not getattr(v, "is_video_model", False)}
+        video_models = {k: v for k, v in forensic_models.items() if getattr(v, "is_video_model", False)}
+        detector = SCRFDDetector(conf_threshold=0.50) if face_models else None
 
-        eval_items = [("train", s) for s in train_samples] + [("test", s) for s in test_samples]
+        if args.test_only:
+            eval_items = [("test", s) for s in test_samples]
+            print(f"[--test-only] Evaluating held-out test split only: {len(eval_items)} samples (skipping {len(train_samples)} train samples).")
+        else:
+            eval_items = [("train", s) for s in train_samples] + [("test", s) for s in test_samples]
         pending = [
             (sp, s) for (sp, s) in eval_items
             if s.sample_id not in completed_map
@@ -557,87 +607,110 @@ def main():
         print(f"Checkpoint Status: {len(eval_items) - len(pending)}/{len(eval_items)} cached; {len(pending)} remaining.\n")
 
         t_start = time.time()
-        batch_size = max(1, args.batch_videos)
+        batch_size = 1 if (video_models and not face_models) else max(1, args.batch_videos)
+        progress_every = 5 if (video_models and not face_models) else batch_size * 5
         faces_detected = 0
         samples_processed = 0
+        reasoning_path = os.path.join(args.output_dir, "skyra_reasoning.jsonl")
 
-        with open(checkpoint_path, "a", encoding="utf-8") as ckpt_f:
+        with open(checkpoint_path, "a", encoding="utf-8") as ckpt_f, \
+             open(reasoning_path, "a", encoding="utf-8") as reason_f:
             for b_start in range(0, len(pending), batch_size):
                 batch_items = pending[b_start:b_start + batch_size]
-                batch_crops: Dict[str, List[np.ndarray]] = {m: [] for m in model_keys}
-                # Per-sample metadata: (split_name, sample, crop_counts, frame_specs)
-                # frame_specs[m] = list of (num_views, quality_weight) per frame
-                batch_meta: List[Tuple[str, MultiMethodSample, Dict[str, int], Dict[str, List[Tuple[int, float]]]]] = []
+                batch_crops: Dict[str, List[np.ndarray]] = {m: [] for m in face_models}
+                # Per-sample metadata: (split_name, sample, crop_counts, frame_specs, video_model_results)
+                batch_meta: List[Tuple[str, MultiMethodSample, Dict[str, int], Dict[str, List[Tuple[int, float]]], Dict[str, Dict[str, Any]]]] = []
 
                 for split_name, sample in batch_items:
-                    frames = extract_sample_frames(sample, max_frames=args.max_frames)
-                    crop_counts = {m: 0 for m in model_keys}
-                    frame_specs: Dict[str, List[Tuple[int, float]]] = {m: [] for m in model_keys}
-                    allow_raw = sample.media_type in {"frames", "image"}
+                    crop_counts = {m: 0 for m in face_models}
+                    frame_specs: Dict[str, List[Tuple[int, float]]] = {m: [] for m in face_models}
+                    video_results: Dict[str, Dict[str, Any]] = {}
 
-                    sample_got_face = False
-                    for f in frames:
-                        primary = detect_face_robust(
-                            detector, f.image_bgr, f.frame_index, f.timestamp_sec, allow_raw_fallback=allow_raw
-                        )
-                        if primary is None:
-                            continue
-                        sample_got_face = True
+                    if face_models and detector is not None:
+                        frames = extract_sample_frames(sample, max_frames=args.max_frames)
+                        allow_raw = sample.media_type in {"frames", "image"}
 
-                        q_wt = (
-                            compute_frame_quality_weight(
-                                f.image_bgr, primary.bbox, primary.confidence, primary.landmarks_5
+                        sample_got_face = False
+                        for f in frames:
+                            primary = detect_face_robust(
+                                detector, f.image_bgr, f.frame_index, f.timestamp_sec, allow_raw_fallback=allow_raw
                             )
-                            if args.tta_quality_gate else 1.0
-                        )
+                            if primary is None:
+                                continue
+                            sample_got_face = True
 
-                        for m_name, model in forensic_models.items():
-                            t_sz = model.get_target_size() if hasattr(model, "get_target_size") else (224, 224)
-                            is_vit = "vit" in m_name.lower()
-                            is_sbi = "efficientnet" in m_name.lower() or "sbi" in m_name.lower()
-                            base_scale = 1.20 if is_vit else (1.15 if is_sbi else 1.30)
-                            use_align = not (is_vit or is_sbi)
-
-                            if args.tta_quality_gate:
-                                views = extract_tta_face_views(
-                                    f.image_bgr,
-                                    primary.bbox,
-                                    primary.landmarks_5,
-                                    target_size=t_sz,
-                                    base_scale=base_scale,
-                                    use_alignment=use_align,
+                            q_wt = (
+                                compute_frame_quality_weight(
+                                    f.image_bgr, primary.bbox, primary.confidence, primary.landmarks_5
                                 )
-                            else:
-                                if use_align:
-                                    c = align_face_gend(f.image_bgr, primary.landmarks_5, target_size=t_sz, scale=base_scale)
-                                    if c is None:
-                                        c = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=base_scale, target_size=t_sz)
-                                else:
-                                    c = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=base_scale, target_size=t_sz)
-                                views = [c] if c is not None else []
+                                if args.tta_quality_gate else 1.0
+                            )
 
-                            if views:
-                                batch_crops[m_name].extend(views)
-                                crop_counts[m_name] += len(views)
-                                frame_specs[m_name].append((len(views), q_wt))
+                            for m_name, model in face_models.items():
+                                t_sz = model.get_target_size() if hasattr(model, "get_target_size") else (224, 224)
+                                is_vit = "vit" in m_name.lower()
+                                is_sbi = "efficientnet" in m_name.lower() or "sbi" in m_name.lower()
+                                base_scale = 1.20 if is_vit else (1.15 if is_sbi else 1.30)
+                                use_align = not (is_vit or is_sbi)
+
+                                if args.tta_quality_gate:
+                                    views = extract_tta_face_views(
+                                        f.image_bgr,
+                                        primary.bbox,
+                                        primary.landmarks_5,
+                                        target_size=t_sz,
+                                        base_scale=base_scale,
+                                        use_alignment=use_align,
+                                    )
+                                else:
+                                    if use_align:
+                                        c = align_face_gend(f.image_bgr, primary.landmarks_5, target_size=t_sz, scale=base_scale)
+                                        if c is None:
+                                            c = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=base_scale, target_size=t_sz)
+                                    else:
+                                        c = crop_context_face(f.image_bgr, primary.bbox, expansion_factor=base_scale, target_size=t_sz)
+                                    views = [c] if c is not None else []
+
+                                if views:
+                                    batch_crops[m_name].extend(views)
+                                    crop_counts[m_name] += len(views)
+                                    frame_specs[m_name].append((len(views), q_wt))
+
+                        if sample_got_face:
+                            faces_detected += 1
+
+                    for m_name, v_model in video_models.items():
+                        res = v_model.predict_video(sample.path, frame_paths=sample.frame_paths)
+                        video_results[m_name] = res
+                        reason_f.write(json.dumps({
+                            "sample_id": sample.sample_id,
+                            "split": split_name,
+                            "method": sample.method,
+                            "super_category": sample.super_category,
+                            "is_fake": bool(sample.is_fake),
+                            "model": m_name,
+                            "score": res["score"],
+                            "verdict": res["verdict"],
+                            "artifacts": res["artifacts"],
+                            "reasoning": res["reasoning"],
+                        }) + "\n")
+                        reason_f.flush()
 
                     samples_processed += 1
-                    if sample_got_face:
-                        faces_detected += 1
-                    batch_meta.append((split_name, sample, crop_counts, frame_specs))
+                    batch_meta.append((split_name, sample, crop_counts, frame_specs, video_results))
 
-                # Batched GPU Stage 3 forward pass
+                # Batched GPU Stage 3 forward pass for face-crop models
                 batch_preds: Dict[str, List[float]] = {}
-                for m_name, model in forensic_models.items():
+                for m_name, model in face_models.items():
                     crops = batch_crops[m_name]
                     batch_preds[m_name] = model.predict_crops(crops, batch_size=64) if crops else []
 
-                cursors = {m: 0 for m in model_keys}
-                for split_name, sample, crop_counts, frame_specs in batch_meta:
+                cursors = {m: 0 for m in face_models}
+                for split_name, sample, crop_counts, frame_specs, video_results in batch_meta:
                     existing_scores = completed_map.get(sample.sample_id, {}).get("scores", {})
                     vid_scores = dict(existing_scores)
 
-                    for m_name, model in forensic_models.items():
+                    for m_name, model in face_models.items():
                         cnt = crop_counts[m_name]
                         raw_preds = batch_preds[m_name][cursors[m_name]:cursors[m_name] + cnt]
                         cursors[m_name] += cnt
@@ -659,6 +732,9 @@ def main():
                         else:
                             vid_scores[m_name] = round(float(model.aggregate_scores(raw_preds)), 5)
 
+                    for m_name, res in video_results.items():
+                        vid_scores[m_name] = round(float(res["score"]), 5)
+
                     record = {
                         "split": split_name,
                         "sample_id": sample.sample_id,
@@ -674,12 +750,16 @@ def main():
                 ckpt_f.flush()
 
                 done_cnt = min(b_start + batch_size, len(pending))
-                if done_cnt % (batch_size * 5) == 0 or done_cnt == len(pending):
+                if done_cnt % progress_every == 0 or done_cnt == len(pending):
                     elapsed = time.time() - t_start
                     rate = done_cnt / max(1e-3, elapsed)
                     eta_min = ((len(pending) - done_cnt) / max(1e-3, rate)) / 60.0
-                    cov = 100.0 * faces_detected / max(1, samples_processed)
-                    print(f"  Progress: {done_cnt:5d}/{len(pending):5d} ({rate:.2f} samples/s | Face Cov: {cov:.1f}% | ETA: {eta_min:.1f} min)")
+                    if face_models:
+                        cov = 100.0 * faces_detected / max(1, samples_processed)
+                        extra = f"Face Cov: {cov:.1f}%"
+                    else:
+                        extra = f"Video Mode: {args.skyra_frames}f/vid"
+                    print(f"  Progress: {done_cnt:5d}/{len(pending):5d} ({rate:.2f} samples/s | {extra} | ETA: {eta_min:.1f} min)")
 
     # Assemble Train & Held-Out Test arrays matching the sampled manifest
     train_records = [completed_map[s.sample_id] for s in train_samples if s.sample_id in completed_map]
@@ -707,20 +787,26 @@ def main():
         calib_y = [1 if r["is_fake"] else 0 for r in train_records]
         calib_scores = {m: [r["scores"].get(m, 0.0) for r in train_records] for m in model_keys}
 
+    if not calib_y:
+        calib_source_desc = "Zero-Shot Test-Only (T = 0.50)"
+        active_strategies = [("Zero-Shot Verdict (T = 0.50)", "default", 0.50)]
+    else:
+        active_strategies = CALIBRATION_STRATEGIES
+
     test_y = [1 if r["is_fake"] else 0 for r in test_records]
     test_scores = {m: [r["scores"].get(m, 0.0) for r in test_records] for m in model_keys}
 
-    # Evaluate all 9 strategies (Dual View: Raw Benchmark + 10:90 Real-World Importance-Weighted)
+    # Evaluate strategies (Raw & Dual-View)
     dual_view_results, _ = evaluate_locked_strategies(
         calib_y=calib_y,
         calib_scores_by_model=calib_scores,
         eval_y=test_y,
         eval_scores_by_model=test_scores,
         rw_pos_prior=args.rw_pos_prior,
-        strategies=CALIBRATION_STRATEGIES,
+        strategies=active_strategies,
     )
     print_dual_view_tables(
-        f"{dataset_label.upper()} DUAL-VIEW EVALUATION ({calib_source_desc})",
+        f"{dataset_label.upper()} EVALUATION ({calib_source_desc})",
         dual_view_results,
         rw_pos_prior=args.rw_pos_prior,
     )
@@ -730,7 +816,7 @@ def main():
     metrics_bal: Dict[str, Dict[str, Any]] = {}
 
     for m in model_keys:
-        t_opt = find_optimal_threshold(calib_y, calib_scores[m], strategy=args.strategy, rw_pos_prior=args.rw_pos_prior)
+        t_opt = find_optimal_threshold(calib_y, calib_scores[m], strategy=args.strategy, rw_pos_prior=args.rw_pos_prior) if calib_y else 0.50
         train_thresholds[m] = t_opt
         metrics_05[m] = evaluate_at_threshold(test_y, test_scores[m], 0.50, rw_pos_prior=args.rw_pos_prior)
         metrics_bal[m] = evaluate_at_threshold(test_y, test_scores[m], t_opt, rw_pos_prior=args.rw_pos_prior)
