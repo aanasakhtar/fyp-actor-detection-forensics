@@ -12,11 +12,12 @@ def test_forensic_metrics_perfect_classifier():
     metrics = compute_forensic_metrics(y_true, y_scores, threshold=0.5)
     
     assert metrics["accuracy"] == 1.0
+    assert metrics["balanced_accuracy"] == 1.0
     assert metrics["roc_auc"] == 1.0
     assert metrics["precision"] == 1.0
     assert metrics["recall"] == 1.0
     assert metrics["f1"] == 1.0
-    assert metrics["mcc"] == 1.0
+    assert "mcc" not in metrics
 
 def test_score_aggregation():
     scores = [0.1, 0.1, 0.2, 0.2, 0.9]  # 4 real frames, 1 spurious high frame
@@ -81,7 +82,8 @@ def test_forensic_metrics_with_confusion_matrix():
     assert fn == 0
     fpr = fp / (fp + tn)
     assert abs(fpr - 0.3333) < 1e-2
-    assert 0.60 < metrics["mcc"] < 0.70
+    assert abs(metrics["balanced_accuracy"] - (5.0 / 6.0)) < 1e-3
+    assert "mcc" not in metrics
 
 
 
@@ -113,9 +115,12 @@ def test_prior_weighted_youden_10_90_and_dual_view_metrics():
     assert abs(dv["precision"] - (90 / 91)) < 1e-3
     assert abs(dv["rw_precision"] - (10 / 19)) < 1e-3
     assert dv["balanced_accuracy"] == 0.95
+    assert dv["accuracy"] == 0.99
+    assert 0.0 <= dv["roc_auc"] <= 1.0
     assert 0.0 <= dv["rw_f1"] <= 1.0
-    assert -1.0 <= dv["rw_mcc"] <= 1.0
     assert 0.0 <= dv["rw_pr_auc"] <= 1.0
+    assert "mcc" not in dv
+    assert "rw_mcc" not in dv
 
     # Verify strict locking across splits (no re-tuning on eval split)
     y_eval = [0, 0, 1, 1]

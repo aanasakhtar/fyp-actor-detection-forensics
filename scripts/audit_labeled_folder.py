@@ -306,8 +306,10 @@ def main():
     for m_name, col, thr in [("GenD (PE-L)", "pe_score", pe_thresh), ("GenD (CLIP-L)", "clip_score", clip_thresh)]:
         if m_name in models:
             dv = compute_dual_view_metrics(y_true, [r[col] for r in rows], threshold=thr, rw_pos_prior=0.10)
-            print(f"{m_name:16s} @ T={thr:.3f} | AUC={dv['roc_auc']:.4f} | BalAcc={dv['balanced_accuracy']*100:5.2f}% | "
-                  f"TPR(ai)={dv['recall']*100:5.2f}% | TNR(real)={dv['specificity']*100:5.2f}% | MCC={dv['mcc']:+.4f}")
+            print(
+                f"{m_name:16s} @ T={thr:.3f} | BalAcc={dv['balanced_accuracy']*100:5.2f}% | "
+                f"RawAcc={dv['accuracy']*100:5.2f}% | AUROC={dv['roc_auc']:.4f}"
+            )
     print("=" * 118 + "\n")
 
     # Print flagged potential label mismatches sorted by strongest disagreement

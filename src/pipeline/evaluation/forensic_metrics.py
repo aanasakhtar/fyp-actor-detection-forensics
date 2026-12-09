@@ -12,7 +12,6 @@ from sklearn.metrics import (
     precision_score,
     recall_score,
     f1_score,
-    matthews_corrcoef,
     confusion_matrix
 )
 
@@ -35,17 +34,18 @@ def compute_forensic_metrics(
     threshold: float = 0.50
 ) -> Dict[str, Any]:
     """
-    Calculate ROC-AUC, PR-AUC, Accuracy, Precision, Recall, F1, MCC, and Confusion Matrix.
+    Calculate ROC-AUC (AUROC), Balanced Accuracy (BalAcc), Raw Accuracy (RawAcc),
+    Confusion Matrix, and auxiliary thresholding/ranking fields (without MCC).
     """
     if len(y_true) == 0 or len(set(y_true)) < 2:
         return {
             "roc_auc": 0.0,
             "pr_auc": 0.0,
             "accuracy": 0.0,
+            "balanced_accuracy": 0.0,
             "precision": 0.0,
             "recall": 0.0,
             "f1": 0.0,
-            "mcc": 0.0,
             "confusion_matrix": [[0, 0], [0, 0]],
             "sample_count": len(y_true)
         }
@@ -60,17 +60,19 @@ def compute_forensic_metrics(
     prec = float(precision_score(y_arr, y_pred, zero_division=0))
     rec = float(recall_score(y_arr, y_pred, zero_division=0))
     f1 = float(f1_score(y_arr, y_pred, zero_division=0))
-    mcc = float(matthews_corrcoef(y_arr, y_pred))
-    cm = confusion_matrix(y_arr, y_pred).tolist()
+    cm = confusion_matrix(y_arr, y_pred, labels=[0, 1]).tolist()
+    tn, fp = cm[0][0], cm[0][1]
+    fn, tp = cm[1][0], cm[1][1]
+    bal_acc = 0.5 * ((tp / max(1, tp + fn)) + (tn / max(1, tn + fp)))
     
     return {
         "roc_auc": round(auc, 4),
         "pr_auc": round(pr_auc, 4),
         "accuracy": round(acc, 4),
+        "balanced_accuracy": round(float(bal_acc), 4),
         "precision": round(prec, 4),
         "recall": round(rec, 4),
         "f1": round(f1, 4),
-        "mcc": round(mcc, 4),
         "confusion_matrix": cm,
         "sample_count": len(y_true)
     }
@@ -212,10 +214,10 @@ def compute_dual_view_metrics(
     """
     Compute BOTH:
       1. Prior-Invariant / Raw Benchmark Metrics:
-         ROC-AUC, Balanced Accuracy, TPR (Recall), TNR (Specificity), FPR (Real),
-         Raw Precision, Raw F1, Raw MCC, Raw PR-AUC, Raw Accuracy.
+         ROC-AUC (AUROC), Balanced Accuracy (BalAcc), Raw Accuracy (RawAcc),
+         plus auxiliary TPR/TNR/FPR/Precision/F1/PR-AUC fields.
       2. Real-World Prior-Adjusted Metrics (e.g., 10% Fake / 90% Real):
-         Sample-weighted RW_Precision, RW_F1, RW_MCC, RW_PR-AUC using:
+         Sample-weighted RW_Precision, RW_F1, RW_PR-AUC using:
            w_pos = rw_pos_prior / test_pos_prior
            w_neg = (1 - rw_pos_prior) / test_neg_prior
     """
@@ -242,7 +244,6 @@ def compute_dual_view_metrics(
             "w_neg": 0.0,
             "rw_precision": 0.0,
             "rw_f1": 0.0,
-            "rw_mcc": 0.0,
             "rw_pr_auc": 0.0,
         })
         return m_dict
@@ -259,7 +260,6 @@ def compute_dual_view_metrics(
 
     rw_precision = float(precision_score(y_arr, y_pred, sample_weight=sample_weights, zero_division=0))
     rw_f1 = float(f1_score(y_arr, y_pred, sample_weight=sample_weights, zero_division=0))
-    rw_mcc = float(matthews_corrcoef(y_arr, y_pred, sample_weight=sample_weights))
     rw_pr_auc = float(average_precision_score(y_arr, score_arr, sample_weight=sample_weights))
 
     m_dict.update({
@@ -270,7 +270,6 @@ def compute_dual_view_metrics(
         "w_neg": round(float(w_neg), 4),
         "rw_precision": round(rw_precision, 4),
         "rw_f1": round(rw_f1, 4),
-        "rw_mcc": round(rw_mcc, 4),
         "rw_pr_auc": round(rw_pr_auc, 4),
     })
     return m_dict
@@ -325,10 +324,9 @@ def print_dual_view_tables(
     comparison_by_model: Dict[str, List[Dict[str, Any]]],
     rw_pos_prior: float = 0.10,
 ) -> None:
-    """Print clean ASCII comparison tables showing Raw Benchmark & Real-World (10:90) metrics side-by-side."""
-    rw_pct = f"{int(round(rw_pos_prior * 100))}:{int(round((1.0 - rw_pos_prior) * 100))}"
-    sep = "=" * 155
-    dash = "-" * 155
+    """Print clean ASCII comparison tables showing BalAcc, RawAcc, and AUROC across threshold strategies."""
+    sep = "=" * 92
+    dash = "-" * 92
     for m, rows in comparison_by_model.items():
         n_eval = rows[0]["sample_count"] if rows else 0
         pos_p = rows[0]["test_pos_prior"] * 100.0 if rows else 0.0
@@ -336,28 +334,19 @@ def print_dual_view_tables(
         print("\n" + sep)
         print(
             f"  {split_title} | MODEL: {m.upper()} | N={n_eval} "
-            f"(Raw Split: {pos_p:.1f}% Fake / {neg_p:.1f}% Real -> Reweighted {rw_pct} Fake:Real)"
+            f"({pos_p:.1f}% Fake / {neg_p:.1f}% Real)"
         )
         print(sep)
         print(
-            f"{'Strategy':35s} | {'T*':6s} | {'AUC':6s} | {'BalAcc':7s} | {'TPR':7s} | {'TNR':7s} | {'FPR':7s} | "
-            f"{'RawPrec':7s} | {'RawF1':6s} || {'RW_Prec':7s} | {'RW_F1':6s} | {'RW_MCC':7s} | {'RW_PRAUC':8s}"
+            f"{'Strategy':35s} | {'T*':6s} | {'BalAcc':8s} | {'RawAcc':8s} | {'AUROC':7s}"
         )
         print(dash)
         for r in rows:
             print(
                 f"{r['strategy_label'][:35]:35s} | "
                 f"{r['threshold']:6.3f} | "
-                f"{r['roc_auc']:6.4f} | "
-                f"{r['balanced_accuracy']*100:6.2f}% | "
-                f"{r['recall']*100:6.2f}% | "
-                f"{r['specificity']*100:6.2f}% | "
-                f"{r['fpr_on_real']*100:6.2f}% | "
-                f"{r['precision']*100:6.2f}% | "
-                f"{r['f1']:6.4f} || "
-                f"{r['rw_precision']*100:6.2f}% | "
-                f"{r['rw_f1']:6.4f} | "
-                f"{r['rw_mcc']:+7.4f} | "
-                f"{r['rw_pr_auc']:8.4f}"
+                f"{r['balanced_accuracy']*100:7.2f}% | "
+                f"{r['accuracy']*100:7.2f}% | "
+                f"{r['roc_auc']:7.4f}"
             )
         print(sep)

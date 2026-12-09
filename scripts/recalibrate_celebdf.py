@@ -6,8 +6,7 @@ Fast Offline Recalibration & Cross-Dataset Label-Shift Evaluation Script.
      - Celeb-DF v2 Held-Out Test split
      - Optional Celeb-DF++ cross-dataset checkpoint (--cross-checkpoint)
 3. Evaluates all 9 threshold strategies (including Prior-Weighted Youden 10:90)
-   under both Prior-Invariant / Raw Benchmark metrics and 10:90 Real-World
-   importance-weighted metrics (RW_Precision, RW_F1, RW_MCC, RW_PR-AUC).
+   reporting BalAcc, RawAcc, and AUROC (MCC removed).
 """
 
 import os
@@ -53,20 +52,20 @@ def plot_strategy_comparison(
     save_path: str,
     rw_pos_prior: float = 0.10,
 ):
-    """Plot Recall vs FPR and RW-F1 / RW-MCC trade-offs across threshold strategies."""
+    """Plot BalAcc, RawAcc, and AUROC across threshold strategies."""
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(17, 6.5), dpi=150)
     strats = [r["strategy_label"] for r in comparison_results]
-    recalls = [r["recall"] * 100.0 for r in comparison_results]
-    fprs = [r["fpr_on_real"] * 100.0 for r in comparison_results]
-    rw_f1s = [r["rw_f1"] * 100.0 for r in comparison_results]
+    bal_accs = [r["balanced_accuracy"] * 100.0 for r in comparison_results]
+    raw_accs = [r["accuracy"] * 100.0 for r in comparison_results]
+    aurocs = [r["roc_auc"] * 100.0 for r in comparison_results]
     thresholds = [r["threshold"] for r in comparison_results]
     x = np.arange(len(strats))
 
-    # Panel 1: Recall vs FPR vs RW-F1
+    # Panel 1: BalAcc vs RawAcc vs AUROC
     w = 0.27
-    b1 = ax1.bar(x - w, recalls, w, label="TPR / Recall (%)", color="#D32F2F", alpha=0.88)
-    b2 = ax1.bar(x, fprs, w, label="FPR on Real (%)", color="#1976D2", alpha=0.88)
-    b3 = ax1.bar(x + w, rw_f1s, w, label=f"RW-F1 @ {int(rw_pos_prior*100)}:{int((1-rw_pos_prior)*100)} (%)", color="#388E3C", alpha=0.88)
+    b1 = ax1.bar(x - w, bal_accs, w, label="BalAcc (%)", color="#1565C0", alpha=0.88)
+    b2 = ax1.bar(x, raw_accs, w, label="RawAcc (%)", color="#388E3C", alpha=0.88)
+    b3 = ax1.bar(x + w, aurocs, w, label="AUROC (%)", color="#7B1FA2", alpha=0.88)
     for grp in (b1, b2, b3):
         for r in grp:
             h = r.get_height()
@@ -77,7 +76,7 @@ def plot_strategy_comparison(
     ax1.set_xticklabels(strats, rotation=25, ha="right", fontweight="bold", fontsize=8.5)
     ax1.set_ylim([0.0, 116.0])
     ax1.set_ylabel("Percentage (%)", fontweight="bold")
-    ax1.set_title(f"HELD-OUT TEST: RECALL, FPR & REAL-WORLD F1 ({model_name})", fontweight="bold", pad=10)
+    ax1.set_title(f"HELD-OUT TEST: BALACC, RAWACC & AUROC ({model_name})", fontweight="bold", pad=10)
     ax1.legend(loc="upper right", framealpha=0.9)
     ax1.grid(axis="y", linestyle="--", alpha=0.5)
 

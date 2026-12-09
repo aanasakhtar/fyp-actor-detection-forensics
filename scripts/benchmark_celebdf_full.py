@@ -196,8 +196,8 @@ def plot_full_celebdf_dashboard(
 
     # Panel 1: Held-Out Test Performance (Train-Optimized T*)
     ax1 = axes[0, 0]
-    m_keys = ["accuracy", "balanced_accuracy", "roc_auc", "f1"]
-    m_labels = ["Accuracy", "Balanced Acc", "ROC-AUC", "F1 Score"]
+    m_keys = ["balanced_accuracy", "accuracy", "roc_auc"]
+    m_labels = ["BalAcc", "RawAcc", "AUROC"]
     x = np.arange(len(m_labels))
     w = 0.8 / max(1, len(models))
 
@@ -505,30 +505,30 @@ def main():
     print_dual_view_tables("CELEB-DF v2 HELD-OUT TEST (FROZEN TRAIN T*)", dual_view_results, rw_pos_prior=args.rw_pos_prior)
 
     # Print Tables
-    print("\n" + "="*138)
+    print("\n" + "=" * 76)
     print(f"      TABLE 1: CALIBRATION / TRAIN SPLIT THRESHOLD OPTIMIZATION [{args.strategy.upper()}] (N = {len(train_y)} VIDEOS)")
-    print("="*138)
-    print(f"{'Forensic Detector':24s} | {'Learned T*':10s} | {'ROC-AUC':7s} | {'Accuracy':8s} | {'Bal Acc':8s} | {'MCC':7s} | {'Recall':7s} | {'FPR (Real)':10s} | {'F1':7s}")
-    print("-" * 138)
+    print("=" * 76)
+    print(f"{'Forensic Detector':24s} | {'Learned T*':10s} | {'BalAcc':8s} | {'RawAcc':8s} | {'AUROC':7s}")
+    print("-" * 76)
     for m, d in train_metrics_cal.items():
-        print(f"{m:24s} | {d['threshold']:10.3f} | {d['roc_auc']:7.4f} | {d['accuracy']*100:6.2f}% | {d['balanced_accuracy']*100:6.2f}% | {d['mcc']:+7.4f} | {d['recall']*100:5.2f}% | {d['fpr_on_real']*100:8.2f}% | {d['f1']:7.4f}")
+        print(f"{m:24s} | {d['threshold']:10.3f} | {d['balanced_accuracy']*100:7.2f}% | {d['accuracy']*100:7.2f}% | {d['roc_auc']:7.4f}")
 
-    print("\n" + "="*138)
+    print("\n" + "=" * 76)
     print(f"      TABLE 2: HELD-OUT TEST SPLIT PERFORMANCE @ DEFAULT THRESHOLD = 0.50 (N = {len(test_y)} VIDEOS)")
-    print("="*138)
-    print(f"{'Forensic Detector':24s} | {'Threshold':10s} | {'ROC-AUC':7s} | {'Accuracy':8s} | {'Bal Acc':8s} | {'MCC':7s} | {'Recall':7s} | {'FPR (Real)':10s} | {'F1':7s}")
-    print("-" * 138)
+    print("=" * 76)
+    print(f"{'Forensic Detector':24s} | {'Threshold':10s} | {'BalAcc':8s} | {'RawAcc':8s} | {'AUROC':7s}")
+    print("-" * 76)
     for m, d in test_metrics_05.items():
-        print(f"{m:24s} | {0.50:10.3f} | {d['roc_auc']:7.4f} | {d['accuracy']*100:6.2f}% | {d['balanced_accuracy']*100:6.2f}% | {d['mcc']:+7.4f} | {d['recall']*100:5.2f}% | {d['fpr_on_real']*100:8.2f}% | {d['f1']:7.4f}")
+        print(f"{m:24s} | {0.50:10.3f} | {d['balanced_accuracy']*100:7.2f}% | {d['accuracy']*100:7.2f}% | {d['roc_auc']:7.4f}")
 
-    print("\n" + "="*138)
+    print("\n" + "=" * 76)
     print(f"      TABLE 3: HELD-OUT TEST SPLIT PERFORMANCE @ FROZEN TRAIN-OPTIMIZED T* [{args.strategy.upper()}] (N = {len(test_y)} VIDEOS)")
-    print("="*138)
-    print(f"{'Forensic Detector':24s} | {'Frozen T*':10s} | {'ROC-AUC':7s} | {'Accuracy':8s} | {'Bal Acc':8s} | {'MCC':7s} | {'Recall':7s} | {'FPR (Real)':10s} | {'F1':7s}")
-    print("-" * 138)
+    print("=" * 76)
+    print(f"{'Forensic Detector':24s} | {'Frozen T*':10s} | {'BalAcc':8s} | {'RawAcc':8s} | {'AUROC':7s}")
+    print("-" * 76)
     for m, d in test_metrics_cal.items():
-        print(f"{m:24s} | {d['threshold']:10.3f} | {d['roc_auc']:7.4f} | {d['accuracy']*100:6.2f}% | {d['balanced_accuracy']*100:6.2f}% | {d['mcc']:+7.4f} | {d['recall']*100:5.2f}% | {d['fpr_on_real']*100:8.2f}% | {d['f1']:7.4f}")
-    print("="*138 + "\n")
+        print(f"{m:24s} | {d['threshold']:10.3f} | {d['balanced_accuracy']*100:7.2f}% | {d['accuracy']*100:7.2f}% | {d['roc_auc']:7.4f}")
+    print("=" * 76 + "\n")
 
     # Category-level breakdown on Held-Out Test Split
     cats = sorted(list(set(test_cats)))
