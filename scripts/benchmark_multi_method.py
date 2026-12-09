@@ -750,7 +750,7 @@ def main():
                 ckpt_f.flush()
 
                 done_cnt = min(b_start + batch_size, len(pending))
-                if done_cnt % progress_every == 0 or done_cnt == len(pending):
+                if (video_models and done_cnt <= 3) or done_cnt % progress_every == 0 or done_cnt == len(pending):
                     elapsed = time.time() - t_start
                     rate = done_cnt / max(1e-3, elapsed)
                     eta_min = ((len(pending) - done_cnt) / max(1e-3, rate)) / 60.0

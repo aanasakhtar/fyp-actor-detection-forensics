@@ -320,7 +320,10 @@ class SkyraVideoDetector:
         import torch
         from transformers import AutoProcessor
 
-        use_bf16 = torch.cuda.is_available() and torch.cuda.is_bf16_supported()
+        # Native hardware BF16 is only available on Ampere (sm_80)+;
+        # Turing (T4, sm_75) and Pascal (P100, sm_60) lack BF16 Tensor Cores and MUST use FP16.
+        cc_major = torch.cuda.get_device_capability(0)[0] if torch.cuda.is_available() else 0
+        use_bf16 = cc_major >= 8
         torch_dtype = torch.bfloat16 if use_bf16 else torch.float16
 
         if self.backend == "vllm":
@@ -352,10 +355,26 @@ class SkyraVideoDetector:
 
         logger.info(
             f"Loading Skyra via transformers from '{self.model_id}' "
-            f"(4bit={self.load_in_4bit}, dtype={torch_dtype})..."
+            f"(4bit={self.load_in_4bit}, dtype={torch_dtype}, cc_major={cc_major})..."
         )
         self.processor = AutoProcessor.from_pretrained(self.model_id)
-        load_kwargs: Dict[str, Any] = {"device_map": "auto"}
+        load_kwargs: Dict[str, Any] = {
+            "device_map": "auto",
+            "low_cpu_mem_usage": True,
+            "attn_implementation": "sdpa",
+        }
+        if torch.cuda.is_available() and not self.load_in_4bit:
+            n_gpus = torch.cuda.device_count()
+            total_vram_gb = sum(
+                torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)
+                for i in range(n_gpus)
+            )
+            if total_vram_gb >= 20.0:
+                load_kwargs["max_memory"] = {
+                    i: f"{max(1, int(torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)) - 1)}GiB"
+                    for i in range(n_gpus)
+                }
+
         if self.load_in_4bit:
             from transformers import BitsAndBytesConfig
 
@@ -365,14 +384,28 @@ class SkyraVideoDetector:
                 bnb_4bit_use_double_quant=True,
                 bnb_4bit_compute_dtype=torch_dtype,
             )
+            self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                self.model_id, **load_kwargs
+            ).eval()
         else:
-            load_kwargs["torch_dtype"] = torch_dtype
+            try:
+                self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    self.model_id, dtype=torch_dtype, **load_kwargs
+                ).eval()
+            except TypeError:
+                self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
+                    self.model_id, torch_dtype=torch_dtype, **load_kwargs
+                ).eval()
 
-        self.model = Qwen2_5_VLForConditionalGeneration.from_pretrained(
-            self.model_id, **load_kwargs
-        ).eval()
         self._collect_verdict_token_ids()
-        logger.info(f"Successfully loaded Skyra model '{self.model_id}'.")
+        actual_dtype = next(self.model.parameters()).dtype
+        dev_map = getattr(self.model, "hf_device_map", None)
+        dev_summary = sorted({str(v) for v in dev_map.values()}) if isinstance(dev_map, dict) else [str(next(self.model.parameters()).device)]
+        logger.info(f"Loaded '{self.model_id}' | param dtype={actual_dtype} | devices={dev_summary}")
+        if any(d in {"cpu", "disk"} for d in dev_summary):
+            logger.warning(
+                f"Skyra offloaded layers to {dev_summary}! Inference will be slow; pass --skyra-4bit for single-GPU execution."
+            )
 
     def _extract_score_from_transformers_output(
         self,
@@ -441,6 +474,8 @@ class SkyraVideoDetector:
         from qwen_vl_utils import process_vision_info
 
         tmp_dir: Optional[str] = None
+        inputs: Any = None
+        gen_out: Any = None
         try:
             tmp_dir, extracted_paths, timestamps = extract_uniform_frames_256p(
                 video_path=video_path,
@@ -485,6 +520,7 @@ class SkyraVideoDetector:
                         **inputs,
                         max_new_tokens=self.max_new_tokens,
                         do_sample=False,
+                        use_cache=True,
                         return_dict_in_generate=True,
                         output_scores=True,
                     )
@@ -493,7 +529,7 @@ class SkyraVideoDetector:
                 gen_ids_tensor = gen_out.sequences[0][in_len:]
                 gen_token_ids = [int(t) for t in gen_ids_tensor.tolist()]
                 raw_text = self.processor.tokenizer.decode(
-                    gen_token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=True
+                    gen_token_ids, skip_special_tokens=True, clean_up_tokenization_spaces=False
                 )
                 verdict = parse_skyra_answer(raw_text)
                 score = self._extract_score_from_transformers_output(
@@ -517,5 +553,8 @@ class SkyraVideoDetector:
                 "raw_response": "",
             }
         finally:
+            del inputs, gen_out
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             if tmp_dir:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
