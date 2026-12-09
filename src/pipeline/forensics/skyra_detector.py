@@ -144,6 +144,134 @@ def compute_verdict_prob_from_logits(
     return float(max(1e-5, min(1.0 - 1e-5, p_fake)))
 
 
+def compute_laplacian_sharpness(image: np.ndarray) -> float:
+    """Compute pure-NumPy 2D discrete Laplacian variance as a fast sharpness metric."""
+    arr = np.asarray(image, dtype=np.float32)
+    if arr.ndim == 3:
+        gray = arr.mean(axis=2)
+    elif arr.ndim == 2:
+        gray = arr
+    else:
+        return 0.0
+    if gray.shape[0] < 3 or gray.shape[1] < 3:
+        return 0.0
+    lap = (
+        -4.0 * gray[1:-1, 1:-1]
+        + gray[:-2, 1:-1]
+        + gray[2:, 1:-1]
+        + gray[1:-1, :-2]
+        + gray[1:-1, 2:]
+    )
+    return float(np.var(lap))
+
+
+def select_sharpest_frame(
+    candidates: List[Tuple[int, np.ndarray]]
+) -> Tuple[int, np.ndarray]:
+    """Return the (frame_idx, frame) candidate with highest Laplacian sharpness."""
+    if not candidates:
+        raise ValueError("select_sharpest_frame received empty candidate list.")
+    if len(candidates) == 1:
+        return candidates[0]
+    best = max(candidates, key=lambda item: compute_laplacian_sharpness(item[1]))
+    return best
+
+
+def fuse_log_odds_probabilities(
+    probs: List[float],
+    weights: Optional[List[float]] = None,
+) -> float:
+    """Fuse multiple p(Fake) scores via weighted average in log-odds (logit) space."""
+    if not probs:
+        return 0.50
+    w_arr = (
+        np.ones(len(probs), dtype=np.float64)
+        if weights is None or len(weights) != len(probs)
+        else np.asarray(weights, dtype=np.float64)
+    )
+    w_sum = float(np.sum(w_arr))
+    if w_sum <= 0:
+        w_arr = np.ones(len(probs), dtype=np.float64)
+        w_sum = float(len(probs))
+    w_arr = w_arr / w_sum
+
+    logits = 0.0
+    eps = 1e-5
+    for p, w in zip(probs, w_arr):
+        pc = max(eps, min(1.0 - eps, float(p)))
+        logits += float(w) * math.log(pc / (1.0 - pc))
+    logits = max(-40.0, min(40.0, logits))
+    fused = 1.0 / (1.0 + math.exp(-logits))
+    return float(max(eps, min(1.0 - eps, fused)))
+
+
+def compute_expanded_portrait_crop_box(
+    bboxes: List[Tuple[float, float, float, float]],
+    frame_w: int,
+    frame_h: int,
+    expand_factor: float = 2.5,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Compute an expanded portrait ROI (x1, y1, x2, y2) centered on the median face box
+    so View 2 preserves facial skin texture, blending boundary, neck, and shoulders.
+    """
+    if not bboxes or frame_w <= 0 or frame_h <= 0:
+        return None
+    arr = np.asarray(bboxes, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] != 4:
+        return None
+    med = np.median(arr, axis=0)
+    x1, y1, x2, y2 = float(med[0]), float(med[1]), float(med[2]), float(med[3])
+    bw = max(1.0, x2 - x1)
+    bh = max(1.0, y2 - y1)
+    cx = 0.5 * (x1 + x2)
+    cy = 0.5 * (y1 + y2)
+
+    half_w = 0.5 * bw * expand_factor
+    half_h = 0.5 * bh * expand_factor
+    ix1 = max(0, int(round(cx - half_w)))
+    iy1 = max(0, int(round(cy - half_h)))
+    ix2 = min(int(frame_w), int(round(cx + half_w)))
+    iy2 = min(int(frame_h), int(round(cy + half_h)))
+    if (ix2 - ix1) < 64 or (iy2 - iy1) < 64:
+        return None
+    return (ix1, iy1, ix2, iy2)
+
+
+def _detect_median_face_box_cv2(
+    frames_bgr: List[np.ndarray],
+    expand_factor: float = 2.5,
+) -> Optional[Tuple[int, int, int, int]]:
+    """Fast CPU Haar-cascade face probe across sampled frames for View 2 portrait ROI."""
+    if not frames_bgr:
+        return None
+    try:
+        import cv2
+
+        cascade_path = os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        clf = cv2.CascadeClassifier(cascade_path)
+        if clf.empty():
+            return None
+
+        step = max(1, len(frames_bgr) // 6)
+        probe_frames = frames_bgr[::step][:6]
+        bboxes: List[Tuple[float, float, float, float]] = []
+        fh, fw = frames_bgr[0].shape[:2]
+
+        for frm in probe_frames:
+            gray = cv2.cvtColor(frm, cv2.COLOR_BGR2GRAY)
+            faces = clf.detectMultiScale(gray, scaleFactor=1.15, minNeighbors=4, minSize=(36, 36))
+            if len(faces) > 0:
+                x, y, w, h = max(faces, key=lambda b: int(b[2]) * int(b[3]))
+                bboxes.append((float(x), float(y), float(x + w), float(y + h)))
+
+        if not bboxes:
+            return None
+        return compute_expanded_portrait_crop_box(bboxes, fw, fh, expand_factor=expand_factor)
+    except Exception:
+        return None
+
+
 def _resize_short_side_256p(frame_bgr: np.ndarray, short_side: int = 256) -> np.ndarray:
     import cv2
 
@@ -157,22 +285,56 @@ def _resize_short_side_256p(frame_bgr: np.ndarray, short_side: int = 256) -> np.
     return cv2.resize(frame_bgr, (new_w, new_h), interpolation=cv2.INTER_LANCZOS4)
 
 
+def write_frames_to_temp_dir(
+    frames_bgr: List[np.ndarray],
+    short_side: int = 256,
+    crop_box: Optional[Tuple[int, int, int, int]] = None,
+    hflip: bool = False,
+) -> Tuple[str, List[str]]:
+    """Save BGR frames (optionally ROI-cropped and/or flipped) as PNGs in a temp dir."""
+    import cv2
+
+    temp_dir = tempfile.mkdtemp(prefix="skyra_view_")
+    saved_paths: List[str] = []
+    for k, frm in enumerate(frames_bgr, start=1):
+        img = frm
+        if crop_box is not None:
+            x1, y1, x2, y2 = crop_box
+            fh, fw = img.shape[:2]
+            cx1 = max(0, min(fw - 1, x1))
+            cy1 = max(0, min(fh - 1, y1))
+            cx2 = max(cx1 + 1, min(fw, x2))
+            cy2 = max(cy1 + 1, min(fh, y2))
+            img = img[cy1:cy2, cx1:cx2]
+        if hflip:
+            img = img[:, ::-1]
+        resized = _resize_short_side_256p(img, short_side=short_side)
+        out_p = os.path.join(temp_dir, f"{k}.png")
+        cv2.imwrite(out_p, resized)
+        saved_paths.append(os.path.abspath(out_p))
+    return temp_dir, saved_paths
+
+
 def extract_uniform_frames_256p(
     video_path: str,
     num_frames: int = 16,
     short_side: int = 256,
     frame_paths_override: Optional[List[str]] = None,
-) -> Tuple[str, List[str], List[float]]:
+    sharp_frame_selection: bool = False,
+    local_window: int = 2,
+    return_raw_frames: bool = False,
+) -> Any:
     """
     Extract up to num_frames uniformly sampled frames, resize short side to
     short_side (256px) with LANCZOS4, and write PNGs to a temporary directory.
-    Returns (temp_dir, frame_paths, timestamps_sec).
+    If return_raw_frames=True, returns (temp_dir, frame_paths, timestamps_sec, raw_frames_bgr).
     """
     import cv2
 
     temp_dir = tempfile.mkdtemp(prefix="skyra_frames_")
     saved_paths: List[str] = []
     timestamps: List[float] = []
+    raw_frames: List[np.ndarray] = []
 
     if frame_paths_override:
         total = len(frame_paths_override)
@@ -186,6 +348,7 @@ def extract_uniform_frames_256p(
             img = cv2.imread(frame_paths_override[idx])
             if img is None:
                 continue
+            raw_frames.append(img)
             resized = _resize_short_side_256p(img, short_side=short_side)
             out_p = os.path.join(temp_dir, f"{k}.png")
             cv2.imwrite(out_p, resized)
@@ -194,6 +357,8 @@ def extract_uniform_frames_256p(
         if not saved_paths:
             shutil.rmtree(temp_dir, ignore_errors=True)
             raise ValueError(f"Failed to read any frames from '{video_path}'.")
+        if return_raw_frames:
+            return temp_dir, saved_paths, timestamps, raw_frames
         return temp_dir, saved_paths, timestamps
 
     # Single-image media fallback
@@ -206,6 +371,8 @@ def extract_uniform_frames_256p(
         resized = _resize_short_side_256p(img, short_side=short_side)
         out_p = os.path.join(temp_dir, "1.png")
         cv2.imwrite(out_p, resized)
+        if return_raw_frames:
+            return temp_dir, [os.path.abspath(out_p)], [0.0], [img]
         return temp_dir, [os.path.abspath(out_p)], [0.0]
 
     cap = cv2.VideoCapture(video_path)
@@ -225,10 +392,24 @@ def extract_uniform_frames_256p(
         else:
             indices = [int(round(i * (total_frames - 1) / (num_frames - 1))) for i in range(num_frames)]
         for idx in indices:
-            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ret, frame = cap.read()
-            if ret and frame is not None:
-                frames_bgr.append((idx, frame))
+            if sharp_frame_selection and total_frames > num_frames and local_window > 0:
+                cand_idxs = sorted({
+                    max(0, min(total_frames - 1, idx + off))
+                    for off in (-local_window, 0, local_window)
+                })
+                cands: List[Tuple[int, np.ndarray]] = []
+                for c_idx in cand_idxs:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, c_idx)
+                    ret, frm = cap.read()
+                    if ret and frm is not None:
+                        cands.append((c_idx, frm))
+                if cands:
+                    frames_bgr.append(select_sharpest_frame(cands))
+            else:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                ret, frame = cap.read()
+                if ret and frame is not None:
+                    frames_bgr.append((idx, frame))
 
     # Sequential fallback if container seek metadata was unreliable
     if not frames_bgr:
@@ -255,12 +436,15 @@ def extract_uniform_frames_256p(
         raise ValueError(f"No readable frames extracted from video: {video_path}")
 
     for k, (idx, frame) in enumerate(frames_bgr, start=1):
+        raw_frames.append(frame)
         resized = _resize_short_side_256p(frame, short_side=short_side)
         out_p = os.path.join(temp_dir, f"{k}.png")
         cv2.imwrite(out_p, resized)
         saved_paths.append(os.path.abspath(out_p))
         timestamps.append(idx / fps)
 
+    if return_raw_frames:
+        return temp_dir, saved_paths, timestamps, raw_frames
     return temp_dir, saved_paths, timestamps
 
 
@@ -282,6 +466,10 @@ class SkyraVideoDetector:
         short_side: int = 256,
         max_new_tokens: int = 1024,
         tensor_parallel_size: Optional[int] = None,
+        sharp_frame_selection: bool = False,
+        enhanced_tta: bool = False,
+        focus_short_side: int = 320,
+        global_weight: float = 0.50,
     ):
         self.model_id = model_id
         self.backend = backend.lower().strip()
@@ -290,6 +478,10 @@ class SkyraVideoDetector:
         self.short_side = int(short_side)
         self.max_new_tokens = int(max_new_tokens)
         self.tensor_parallel_size = tensor_parallel_size
+        self.enhanced_tta = bool(enhanced_tta)
+        self.sharp_frame_selection = bool(sharp_frame_selection) or self.enhanced_tta
+        self.focus_short_side = int(focus_short_side)
+        self.global_weight = float(global_weight)
 
         self.model: Any = None
         self.llm: Any = None
@@ -464,46 +656,39 @@ class SkyraVideoDetector:
             return 0.05
         return 0.50
 
-    def predict_video(
+    def _infer_frame_paths(
         self,
-        video_path: str,
-        frame_paths: Optional[List[str]] = None,
+        extracted_paths: List[str],
+        timestamps: List[float],
     ) -> Dict[str, Any]:
-        """Run Skyra CoT + verdict inference on one video and return score & grounded artifacts."""
+        """Run a single Skyra forward pass over prepared PNG frame paths."""
         import torch
         from qwen_vl_utils import process_vision_info
 
-        tmp_dir: Optional[str] = None
-        inputs: Any = None
-        gen_out: Any = None
-        try:
-            tmp_dir, extracted_paths, timestamps = extract_uniform_frames_256p(
-                video_path=video_path,
-                num_frames=self.num_frames,
-                short_side=self.short_side,
-                frame_paths_override=frame_paths,
-            )
-            messages = build_skyra_messages(extracted_paths, timestamps)
-            prompt = self.processor.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
-            )
+        messages = build_skyra_messages(extracted_paths, timestamps)
+        prompt = self.processor.apply_chat_template(
+            messages, tokenize=False, add_generation_prompt=True
+        )
 
-            if self.backend == "vllm":
-                image_inputs, _, video_kwargs = process_vision_info(
-                    messages, return_video_kwargs=True
-                )
-                mm_data = {"image": image_inputs} if image_inputs is not None else {}
-                llm_inputs = {
-                    "prompt": prompt,
-                    "multi_modal_data": mm_data,
-                    "mm_processor_kwargs": video_kwargs,
-                }
-                outputs = self.llm.generate([llm_inputs], sampling_params=self.sampling_params, use_tqdm=False)
-                comp = outputs[0].outputs[0]
-                raw_text = comp.text
-                verdict = parse_skyra_answer(raw_text)
-                score = self._extract_score_from_vllm_output(comp, verdict)
-            else:
+        if self.backend == "vllm":
+            image_inputs, _, video_kwargs = process_vision_info(
+                messages, return_video_kwargs=True
+            )
+            mm_data = {"image": image_inputs} if image_inputs is not None else {}
+            llm_inputs = {
+                "prompt": prompt,
+                "multi_modal_data": mm_data,
+                "mm_processor_kwargs": video_kwargs,
+            }
+            outputs = self.llm.generate([llm_inputs], sampling_params=self.sampling_params, use_tqdm=False)
+            comp = outputs[0].outputs[0]
+            raw_text = comp.text
+            verdict = parse_skyra_answer(raw_text)
+            score = self._extract_score_from_vllm_output(comp, verdict)
+        else:
+            inputs: Any = None
+            gen_out: Any = None
+            try:
                 image_inputs, video_inputs = process_vision_info(messages)
                 inputs = self.processor(
                     text=[prompt],
@@ -535,13 +720,94 @@ class SkyraVideoDetector:
                 score = self._extract_score_from_transformers_output(
                     gen_token_ids, gen_out.scores, verdict
                 )
+            finally:
+                del inputs, gen_out
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
+        return {
+            "score": round(float(score), 5),
+            "verdict": verdict,
+            "reasoning": extract_skyra_think(raw_text),
+            "artifacts": extract_skyra_artifacts(raw_text),
+            "raw_response": raw_text,
+        }
+
+    def predict_video(
+        self,
+        video_path: str,
+        frame_paths: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Run Skyra CoT + verdict inference (vanilla or Enhanced Dual-Scale TTA)."""
+        tmp_dir: Optional[str] = None
+        tmp_view2_dir: Optional[str] = None
+        try:
+            if not self.enhanced_tta:
+                tmp_dir, extracted_paths, timestamps = extract_uniform_frames_256p(
+                    video_path=video_path,
+                    num_frames=self.num_frames,
+                    short_side=self.short_side,
+                    frame_paths_override=frame_paths,
+                    sharp_frame_selection=self.sharp_frame_selection,
+                )
+                return self._infer_frame_paths(extracted_paths, timestamps)
+
+            # Enhanced Dual-Scale TTA:
+            #   View 1 = Sharp-selected Global 256p
+            #   View 2 = Expanded 2.5x Portrait ROI @ 320p (or Flipped Full-Scene @ 320p)
+            tmp_dir, extracted_paths, timestamps, raw_frames = extract_uniform_frames_256p(
+                video_path=video_path,
+                num_frames=self.num_frames,
+                short_side=self.short_side,
+                frame_paths_override=frame_paths,
+                sharp_frame_selection=True,
+                return_raw_frames=True,
+            )
+            res_global = self._infer_frame_paths(extracted_paths, timestamps)
+
+            roi_box = _detect_median_face_box_cv2(raw_frames, expand_factor=2.5)
+            if roi_box is not None:
+                view2_mode = "portrait_320p"
+                tmp_view2_dir, view2_paths = write_frames_to_temp_dir(
+                    raw_frames, short_side=self.focus_short_side, crop_box=roi_box, hflip=False
+                )
+            else:
+                view2_mode = "hflip_320p"
+                tmp_view2_dir, view2_paths = write_frames_to_temp_dir(
+                    raw_frames, short_side=self.focus_short_side, crop_box=None, hflip=True
+                )
+
+            res_focus = self._infer_frame_paths(view2_paths, timestamps)
+            fused_score = fuse_log_odds_probabilities(
+                [res_global["score"], res_focus["score"]],
+                weights=[self.global_weight, 1.0 - self.global_weight],
+            )
+            verdict = "Fake" if fused_score >= 0.50 else "Real"
+
+            seen_arts = set()
+            merged_arts: List[Dict[str, str]] = []
+            for a in (res_global["artifacts"] + res_focus["artifacts"]):
+                key = (a.get("type", ""), a.get("time", ""), a.get("bbox", ""))
+                if key not in seen_arts:
+                    seen_arts.add(key)
+                    merged_arts.append(a)
+
+            combined_reasoning = (
+                f"[View 1 - Global 256p | p={res_global['score']:.4f} | {res_global['verdict']}]\n"
+                f"{res_global['reasoning']}\n\n"
+                f"[View 2 - {view2_mode} | p={res_focus['score']:.4f} | {res_focus['verdict']}]\n"
+                f"{res_focus['reasoning']}"
+            )
             return {
-                "score": round(float(score), 5),
+                "score": round(float(fused_score), 5),
                 "verdict": verdict,
-                "reasoning": extract_skyra_think(raw_text),
-                "artifacts": extract_skyra_artifacts(raw_text),
-                "raw_response": raw_text,
+                "reasoning": combined_reasoning,
+                "artifacts": merged_arts,
+                "raw_response": res_global["raw_response"],
+                "view_scores": {
+                    "global_256p": res_global["score"],
+                    view2_mode: res_focus["score"],
+                },
             }
         except Exception as e:
             logger.warning(f"Skyra inference failed on '{video_path}': {e}")
@@ -553,8 +819,7 @@ class SkyraVideoDetector:
                 "raw_response": "",
             }
         finally:
-            del inputs, gen_out
-            if torch.cuda.is_available():
-                torch.cuda.empty_cache()
             if tmp_dir:
                 shutil.rmtree(tmp_dir, ignore_errors=True)
+            if tmp_view2_dir:
+                shutil.rmtree(tmp_view2_dir, ignore_errors=True)

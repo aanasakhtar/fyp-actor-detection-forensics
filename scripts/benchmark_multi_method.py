@@ -67,9 +67,12 @@ def init_forensic_models(
     skyra_4bit: bool = False,
     skyra_frames: int = 16,
     skyra_max_tokens: int = 1024,
+    skyra_enhanced: bool = False,
+    skyra_sharp_only: bool = False,
 ) -> Dict[str, Any]:
     """Instantiate requested forensic detection models."""
     models = {}
+    skyra_suffix = " (Enhanced)" if skyra_enhanced else (" (Sharp)" if skyra_sharp_only else "")
     for name in model_names:
         key = name.lower().strip()
         try:
@@ -84,20 +87,24 @@ def init_forensic_models(
             elif key in ["gend-dinov3", "dinov3"]:
                 models["GenD (DINOv3-L)"] = GenDDINOv3Detector()
             elif key in ["skyra", "skyra-rl"]:
-                models["Skyra-RL"] = SkyraVideoDetector(
+                models[f"Skyra-RL{skyra_suffix}"] = SkyraVideoDetector(
                     model_id=SKYRA_RL_MODEL_ID,
                     backend=skyra_backend,
                     load_in_4bit=skyra_4bit,
                     num_frames=skyra_frames,
                     max_new_tokens=skyra_max_tokens,
+                    sharp_frame_selection=skyra_sharp_only or skyra_enhanced,
+                    enhanced_tta=skyra_enhanced,
                 )
             elif key == "skyra-sft":
-                models["Skyra-SFT"] = SkyraVideoDetector(
+                models[f"Skyra-SFT{skyra_suffix}"] = SkyraVideoDetector(
                     model_id=SKYRA_SFT_MODEL_ID,
                     backend=skyra_backend,
                     load_in_4bit=skyra_4bit,
                     num_frames=skyra_frames,
                     max_new_tokens=skyra_max_tokens,
+                    sharp_frame_selection=skyra_sharp_only or skyra_enhanced,
+                    enhanced_tta=skyra_enhanced,
                 )
             else:
                 logger.warning(f"Unknown forensic model '{name}'. Skipping.")
@@ -456,6 +463,10 @@ def main():
                         help="Uniform frames extracted per video for Skyra (official default: 16).")
     parser.add_argument("--skyra-max-tokens", type=int, default=1024,
                         help="Max generated tokens per video for Skyra CoT reasoning + verdict (default: 1024).")
+    parser.add_argument("--skyra-enhanced", action="store_true",
+                        help="Enable Enhanced Skyra: quality-gated sharp-frame selection + dual-scale TTA (256p global + 320p portrait/hflip) fused in log-odds space.")
+    parser.add_argument("--skyra-sharp-only", action="store_true",
+                        help="Enable 1-pass quality-gated sharp-frame selection for Skyra (no 2nd TTA pass).")
     parser.add_argument("--rw-pos-prior", type=float, default=0.10,
                         help="Real-world Fake prior for importance-weighted metrics (default: 0.10 = 10%% Fake / 90%% Real).")
     parser.add_argument("--train-ratio", type=float, default=0.70, help="Calibration/Train split proportion (default: 0.70).")
@@ -585,6 +596,8 @@ def main():
             skyra_4bit=args.skyra_4bit,
             skyra_frames=args.skyra_frames,
             skyra_max_tokens=args.skyra_max_tokens,
+            skyra_enhanced=args.skyra_enhanced,
+            skyra_sharp_only=args.skyra_sharp_only,
         )
         if not forensic_models:
             logger.error("No forensic models could be loaded. Exiting.")
@@ -682,7 +695,7 @@ def main():
                     for m_name, v_model in video_models.items():
                         res = v_model.predict_video(sample.path, frame_paths=sample.frame_paths)
                         video_results[m_name] = res
-                        reason_f.write(json.dumps({
+                        r_entry = {
                             "sample_id": sample.sample_id,
                             "split": split_name,
                             "method": sample.method,
@@ -693,7 +706,10 @@ def main():
                             "verdict": res["verdict"],
                             "artifacts": res["artifacts"],
                             "reasoning": res["reasoning"],
-                        }) + "\n")
+                        }
+                        if res.get("view_scores"):
+                            r_entry["view_scores"] = res["view_scores"]
+                        reason_f.write(json.dumps(r_entry) + "\n")
                         reason_f.flush()
 
                     samples_processed += 1

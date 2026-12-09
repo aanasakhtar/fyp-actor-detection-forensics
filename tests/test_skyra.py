@@ -2,6 +2,9 @@
 CPU-only unit tests for Skyra MLLM prompt construction, output parsing, and logit scoring.
 """
 
+import os
+import sys
+import subprocess
 import numpy as np
 
 from pipeline.forensics.skyra_detector import (
@@ -11,6 +14,10 @@ from pipeline.forensics.skyra_detector import (
     parse_skyra_answer,
     extract_skyra_artifacts,
     compute_verdict_prob_from_logits,
+    compute_laplacian_sharpness,
+    select_sharpest_frame,
+    fuse_log_odds_probabilities,
+    compute_expanded_portrait_crop_box,
 )
 
 
@@ -69,3 +76,48 @@ def test_skyra_verdict_logit_probability():
     logits[10] = 3.0
     logits[20] = 3.0
     assert abs(compute_verdict_prob_from_logits(logits, fake_ids, real_ids) - 0.50) < 1e-5
+
+
+def test_laplacian_sharpness_and_frame_selection():
+    flat = np.full((64, 64, 3), 128, dtype=np.uint8)
+    rng = np.random.RandomState(42)
+    sharp = rng.randint(0, 255, (64, 64, 3), dtype=np.uint8)
+    assert compute_laplacian_sharpness(sharp) > compute_laplacian_sharpness(flat)
+
+    best_idx, best_frm = select_sharpest_frame([(10, flat), (12, sharp), (14, flat)])
+    assert best_idx == 12
+    assert best_frm is sharp
+
+
+def test_log_odds_probability_fusion():
+    # Symmetry at 0.50
+    assert abs(fuse_log_odds_probabilities([0.80, 0.20]) - 0.50) < 1e-5
+    # Confident Real (0.02) suppresses weak borderline false alarm (0.55)
+    assert fuse_log_odds_probabilities([0.55, 0.02]) < 0.20
+    # Confident Fake (0.98) rescues borderline global view (0.45)
+    assert fuse_log_odds_probabilities([0.45, 0.98]) > 0.80
+
+
+def test_expanded_portrait_crop_box():
+    assert compute_expanded_portrait_crop_box([], 640, 480) is None
+    bboxes = [(260.0, 140.0, 380.0, 260.0), (262.0, 142.0, 382.0, 262.0)]
+    box = compute_expanded_portrait_crop_box(bboxes, frame_w=640, frame_h=480, expand_factor=2.5)
+    assert box is not None
+    x1, y1, x2, y2 = box
+    assert 0 <= x1 < 260 and 382 < x2 <= 640
+    assert 0 <= y1 < 140 and 262 < y2 <= 480
+
+
+def test_local_benchmark_runner_dry_run():
+    repo_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    script = os.path.join(repo_root, "scripts", "run_local_benchmarks.py")
+    proc = subprocess.run(
+        [sys.executable, script, "--suite", "smoke", "--celebdf-v2-dir", "/tmp/dummy", "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert "--tta-quality-gate" in proc.stdout
+    assert "--skyra-enhanced" in proc.stdout
+    assert "--test-only" in proc.stdout
