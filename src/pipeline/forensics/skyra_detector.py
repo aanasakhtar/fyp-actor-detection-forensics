@@ -557,7 +557,10 @@ class SkyraVideoDetector:
             "low_cpu_mem_usage": True,
             "attn_implementation": "sdpa",
         }
-        if torch.cuda.is_available() and not self.load_in_4bit:
+        if torch.cuda.is_available() and self.load_in_4bit and torch.cuda.device_count() == 1:
+            # Pin 4-bit quantized weights strictly onto GPU 0 (important for multi-process CUDA_VISIBLE_DEVICES workers)
+            load_kwargs["device_map"] = {"": 0}
+        elif torch.cuda.is_available() and not self.load_in_4bit:
             n_gpus = torch.cuda.device_count()
             total_vram_gb = sum(
                 torch.cuda.get_device_properties(i).total_memory / (1024 ** 3)
