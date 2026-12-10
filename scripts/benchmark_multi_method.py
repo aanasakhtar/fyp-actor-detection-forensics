@@ -455,6 +455,8 @@ def main():
                         help="Optional external calibration checkpoint (e.g. Celeb-DF v2 celebdf_full_checkpoint.jsonl) to lock T* strictly from its 'train' split without re-tuning.")
     parser.add_argument("--test-only", action="store_true",
                         help="Evaluate ONLY the held-out test split (useful for heavy MLLM classifiers like Skyra on exact benchmark splits).")
+    parser.add_argument("--eval-all", action="store_true",
+                        help="Evaluate ALL sampled videos as the test split (zero-shot T=0.50, ideal for small curated sets like 83 wild YouTube videos).")
     parser.add_argument("--skyra-backend", type=str, default="transformers", choices=["transformers", "vllm"],
                         help="Inference backend for Skyra MLLM models (default: transformers).")
     parser.add_argument("--skyra-4bit", action="store_true",
@@ -522,9 +524,12 @@ def main():
             sample_by=args.sample_by,
             seed=args.seed,
         )
-        train_samples, test_samples = MultiMethodDatasetLoader.get_train_test_splits(
-            sampled, train_ratio=args.train_ratio, seed=args.seed
-        )
+        if args.eval_all:
+            train_samples, test_samples = [], list(sampled)
+        else:
+            train_samples, test_samples = MultiMethodDatasetLoader.get_train_test_splits(
+                sampled, train_ratio=args.train_ratio, seed=args.seed
+            )
 
         # Print Inventory Table
         print("\n" + "=" * 106)
@@ -607,7 +612,10 @@ def main():
         video_models = {k: v for k, v in forensic_models.items() if getattr(v, "is_video_model", False)}
         detector = SCRFDDetector(conf_threshold=0.50) if face_models else None
 
-        if args.test_only:
+        if args.eval_all:
+            eval_items = [("test", s) for s in test_samples]
+            print(f"[--eval-all] Evaluating ALL {len(eval_items)} sampled videos (zero-shot mode, no train split).")
+        elif args.test_only:
             eval_items = [("test", s) for s in test_samples]
             print(f"[--test-only] Evaluating held-out test split only: {len(eval_items)} samples (skipping {len(train_samples)} train samples).")
         else:
@@ -749,7 +757,7 @@ def main():
                             vid_scores[m_name] = round(float(model.aggregate_scores(raw_preds)), 5)
 
                     for m_name, res in video_results.items():
-                        vid_scores[m_name] = round(float(res["score"]), 5)
+                        vid_scores[m_name] = round(float(res["score"]), 6)
 
                     record = {
                         "split": split_name,

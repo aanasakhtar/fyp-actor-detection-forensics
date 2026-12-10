@@ -62,15 +62,21 @@ def test_skyra_verdict_logit_probability():
     fake_ids = [10, 11]
     real_ids = [20, 21]
 
-    # Strong Fake logit
+    # Temperature scaling keeps Fake > Real ordering and avoids GRPO saturation
     logits[10] = 6.0
     logits[20] = 1.0
-    assert compute_verdict_prob_from_logits(logits, fake_ids, real_ids) > 0.99
+    p_mod = compute_verdict_prob_from_logits(logits, fake_ids, real_ids)
+    assert p_mod > 0.75
+
+    logits[10] = 16.0
+    logits[20] = 1.0
+    p_strong = compute_verdict_prob_from_logits(logits, fake_ids, real_ids)
+    assert p_strong > p_mod and p_strong < 1.0
 
     # Strong Real logit
     logits[10] = 1.0
     logits[20] = 6.0
-    assert compute_verdict_prob_from_logits(logits, fake_ids, real_ids) < 0.01
+    assert compute_verdict_prob_from_logits(logits, fake_ids, real_ids) < 0.25
 
     # Equal logits -> ~0.5
     logits[10] = 3.0
@@ -121,3 +127,12 @@ def test_local_benchmark_runner_dry_run():
     assert "--tta-quality-gate" in proc.stdout
     assert "--skyra-enhanced" in proc.stdout
     assert "--test-only" in proc.stdout
+
+    proc_wild = subprocess.run(
+        [sys.executable, script, "--suite", "wild_youtube", "--wild-dir", "/tmp/wild", "--only-skyra", "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_wild.returncode == 0, proc_wild.stderr
+    assert "--eval-all" in proc_wild.stdout

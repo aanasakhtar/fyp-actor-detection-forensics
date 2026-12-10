@@ -78,13 +78,14 @@ def build_benchmark_plan(
     batch_videos: int = 16,
     only_skyra: bool = False,
     skip_enhanced_skyra: bool = False,
+    wild_dir: str = "",
 ) -> List[Dict[str, Any]]:
     """Build deterministic list of benchmark commands for the requested suite."""
     jobs: List[Dict[str, Any]] = []
 
-    def add_skyra_common(cmd: List[str]) -> List[str]:
+    def add_skyra_common(cmd: List[str], eval_all: bool = False) -> List[str]:
         cmd.extend([
-            "--test-only",
+            "--eval-all" if eval_all else "--test-only",
             "--skyra-backend", skyra_backend,
             "--skyra-frames", str(skyra_frames),
             "--skyra-max-tokens", str(skyra_max_tokens),
@@ -100,6 +101,7 @@ def build_benchmark_plan(
         fakes_per_method: int,
         max_reals: int,
         include_gend_baseline: bool,
+        eval_all: bool = False,
     ) -> None:
         base_args = [
             sys.executable, "-u", BENCHMARK_SCRIPT,
@@ -139,7 +141,8 @@ def build_benchmark_plan(
             base_args + [
                 "--models", "skyra",
                 "--output-dir", os.path.join(output_root, f"{tag}_skyra_vanilla"),
-            ]
+            ],
+            eval_all=eval_all,
         )
         jobs.append({
             "name": f"{tag}_skyra_vanilla",
@@ -154,7 +157,8 @@ def build_benchmark_plan(
                     "--models", "skyra",
                     "--skyra-enhanced",
                     "--output-dir", os.path.join(output_root, f"{tag}_skyra_enhanced"),
-                ]
+                ],
+                eval_all=eval_all,
             )
             jobs.append({
                 "name": f"{tag}_skyra_enhanced",
@@ -173,6 +177,18 @@ def build_benchmark_plan(
             fakes_per_method=35,
             max_reals=35,
             include_gend_baseline=False,
+        )
+    elif suite == "wild_youtube":
+        if not wild_dir:
+            raise ValueError("--wild-dir is required for suite 'wild_youtube'.")
+        append_dataset_jobs(
+            tag="wild_yt_83",
+            dataset_type="auto",
+            data_dir=wild_dir,
+            fakes_per_method=0,
+            max_reals=0,
+            include_gend_baseline=False,
+            eval_all=True,
         )
     elif suite in {"toy_celebdf_v2", "all"}:
         if not celebdf_v2_dir:
@@ -261,11 +277,12 @@ def main() -> None:
         "--suite",
         type=str,
         default="smoke",
-        choices=["smoke", "toy_celebdf_v2", "toy_celebdf_pp", "all"],
+        choices=["smoke", "wild_youtube", "toy_celebdf_v2", "toy_celebdf_pp", "all"],
         help="Benchmark suite preset (default: smoke).",
     )
     parser.add_argument("--celebdf-v2-dir", type=str, default="", help="Path to Celeb-DF v2 root folder.")
     parser.add_argument("--celebdf-pp-dir", type=str, default="", help="Path to Celeb-DF++ root folder.")
+    parser.add_argument("--wild-dir", type=str, default="", help="Path to curated wild folder with real/ and ai/ subfolders.")
     parser.add_argument(
         "--output-root",
         type=str,
@@ -326,6 +343,7 @@ def main() -> None:
         batch_videos=args.batch_videos,
         only_skyra=args.only_skyra,
         skip_enhanced_skyra=args.skip_enhanced_skyra,
+        wild_dir=args.wild_dir,
     )
 
     print(f"Planned {len(jobs)} benchmark run(s) for suite '{args.suite}':")

@@ -129,19 +129,21 @@ def compute_verdict_prob_from_logits(
     logits_vec: np.ndarray,
     fake_token_ids: List[int],
     real_token_ids: List[int],
+    temperature: float = 4.0,
 ) -> float:
-    """Compute calibrated 2-way softmax probability p(Fake) from raw LM logits."""
+    """Compute temperature-scaled 2-way softmax p(Fake) to prevent GRPO logit saturation."""
     arr = np.asarray(logits_vec, dtype=np.float64)
     v_fake = [i for i in fake_token_ids if 0 <= i < len(arr)]
     v_real = [i for i in real_token_ids if 0 <= i < len(arr)]
     if not v_fake or not v_real:
         return 0.50
 
+    tau = max(1e-3, float(temperature))
     log_fake = _logsumexp_1d(arr[v_fake])
     log_real = _logsumexp_1d(arr[v_real])
-    diff = max(-40.0, min(40.0, log_real - log_fake))
+    diff = max(-40.0, min(40.0, (log_real - log_fake) / tau))
     p_fake = 1.0 / (1.0 + math.exp(diff))
-    return float(max(1e-5, min(1.0 - 1e-5, p_fake)))
+    return float(max(1e-6, min(1.0 - 1e-6, p_fake)))
 
 
 def compute_laplacian_sharpness(image: np.ndarray) -> float:
@@ -641,13 +643,13 @@ class SkyraVideoDetector:
                     fake_lps = [lp_dict[t].logprob for t in self.fake_token_ids if t in lp_dict]
                     real_lps = [lp_dict[t].logprob for t in self.real_token_ids if t in lp_dict]
                     if fake_lps and real_lps:
-                        diff = max(-40.0, min(40.0, max(real_lps) - max(fake_lps)))
+                        diff = max(-40.0, min(40.0, (max(real_lps) - max(fake_lps)) / 4.0))
                         p_fake = 1.0 / (1.0 + math.exp(diff))
                         if verdict == "Fake" and p_fake < 0.50:
                             return 0.95
                         if verdict == "Real" and p_fake > 0.50:
                             return 0.05
-                        return float(max(1e-5, min(1.0 - 1e-5, p_fake)))
+                        return float(max(1e-6, min(1.0 - 1e-6, p_fake)))
                     break
 
         if verdict == "Fake":
@@ -726,7 +728,7 @@ class SkyraVideoDetector:
                     torch.cuda.empty_cache()
 
         return {
-            "score": round(float(score), 5),
+            "score": round(float(score), 6),
             "verdict": verdict,
             "reasoning": extract_skyra_think(raw_text),
             "artifacts": extract_skyra_artifacts(raw_text),
@@ -799,7 +801,7 @@ class SkyraVideoDetector:
                 f"{res_focus['reasoning']}"
             )
             return {
-                "score": round(float(fused_score), 5),
+                "score": round(float(fused_score), 6),
                 "verdict": verdict,
                 "reasoning": combined_reasoning,
                 "artifacts": merged_arts,
