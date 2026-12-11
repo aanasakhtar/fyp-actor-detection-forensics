@@ -61,24 +61,70 @@ def load_jsonl_checkpoint(path: str) -> Dict[str, Dict[str, Any]]:
 
 
 def _import_resume_checkpoints(output_dir: str, resume_dir: str) -> None:
-    """Copy/merge checkpoint records from --resume-dir into output_dir without overwriting newer work."""
+    """Copy/merge checkpoint records (including worker shards) from --resume-dir into output_dir."""
     if not resume_dir or not os.path.exists(resume_dir):
         return
-    for ckpt_name in ["stage1_checkpoint.jsonl", "stage2_checkpoint.jsonl", "skyra_stage2_reasoning.jsonl"]:
-        src = os.path.join(resume_dir, ckpt_name)
-        dst = os.path.join(output_dir, ckpt_name)
-        if not os.path.exists(src):
-            continue
-        existing = load_jsonl_checkpoint(dst)
-        imported = load_jsonl_checkpoint(src)
+
+    # 1. Stage-1 checkpoint
+    s1_src = os.path.join(resume_dir, "stage1_checkpoint.jsonl")
+    s1_dst = os.path.join(output_dir, "stage1_checkpoint.jsonl")
+    if os.path.exists(s1_src):
+        existing = load_jsonl_checkpoint(s1_dst)
+        imported = load_jsonl_checkpoint(s1_src)
         added = 0
-        with open(dst, "a", encoding="utf-8") as out_f:
+        with open(s1_dst, "a", encoding="utf-8") as out_f:
             for sid, rec in imported.items():
                 if sid not in existing:
                     out_f.write(json.dumps(rec) + "\n")
                     added += 1
         if added > 0:
-            logger.info(f"Imported {added} cached records from '{src}' -> '{dst}'.")
+            logger.info(f"Imported {added} cached records from '{s1_src}' -> '{s1_dst}'.")
+
+    # 2. Stage-2 checkpoint + any worker shards (preferring non-Error verdicts)
+    s2_dst = os.path.join(output_dir, "stage2_checkpoint.jsonl")
+    s2_existing = load_jsonl_checkpoint(s2_dst)
+    s2_sources = [os.path.join(resume_dir, "stage2_checkpoint.jsonl")] + sorted(
+        os.path.join(resume_dir, fn)
+        for fn in os.listdir(resume_dir)
+        if fn.startswith("stage2_worker_") and fn.endswith(".jsonl")
+    )
+    s2_added = 0
+    for src in s2_sources:
+        if not os.path.exists(src):
+            continue
+        for sid, rec in load_jsonl_checkpoint(src).items():
+            cur = s2_existing.get(sid)
+            if cur is None or (cur.get("skyra_verdict") == "Error" and rec.get("skyra_verdict") != "Error"):
+                s2_existing[sid] = rec
+                s2_added += 1
+    if s2_added > 0:
+        with open(s2_dst, "w", encoding="utf-8") as out_f:
+            for sid in sorted(s2_existing.keys()):
+                out_f.write(json.dumps(s2_existing[sid]) + "\n")
+        logger.info(f"Imported/updated {s2_added} Stage-2 records from '{resume_dir}' -> '{s2_dst}'.")
+
+    # 3. Reasoning logs + any worker reasoning shards
+    r_dst = os.path.join(output_dir, "skyra_stage2_reasoning.jsonl")
+    r_existing = load_jsonl_checkpoint(r_dst)
+    r_sources = [os.path.join(resume_dir, "skyra_stage2_reasoning.jsonl")] + sorted(
+        os.path.join(resume_dir, fn)
+        for fn in os.listdir(resume_dir)
+        if fn.startswith("skyra_stage2_reasoning_") and fn.endswith(".jsonl")
+    )
+    r_added = 0
+    for src in r_sources:
+        if not os.path.exists(src):
+            continue
+        for sid, rec in load_jsonl_checkpoint(src).items():
+            cur = r_existing.get(sid)
+            if cur is None or (cur.get("verdict") == "Error" and rec.get("verdict") != "Error"):
+                r_existing[sid] = rec
+                r_added += 1
+    if r_added > 0:
+        with open(r_dst, "w", encoding="utf-8") as out_f:
+            for sid in sorted(r_existing.keys()):
+                out_f.write(json.dumps(r_existing[sid]) + "\n")
+        logger.info(f"Imported/updated {r_added} Skyra reasoning records from '{resume_dir}' -> '{r_dst}'.")
 
 
 def _load_all_stage2_records(output_dir: str) -> Dict[str, Dict[str, Any]]:
@@ -326,6 +372,7 @@ def run_stage2(
     skyra_workers: int = 0,
     skyra_enhanced: bool = False,
     run_skyra_on_all: bool = False,
+    retry_errors: bool = False,
     worker_rank: int = -1,
     worker_total: int = 1,
     manifest_path: str = "",
@@ -352,15 +399,24 @@ def run_stage2(
             escalated_queue.append(s)
 
     completed_s2 = _load_all_stage2_records(output_dir)
-    pending = [s for s in escalated_queue if s["sample_id"] not in completed_s2]
+    pending = [
+        s for s in escalated_queue
+        if s["sample_id"] not in completed_s2
+        or (retry_errors and completed_s2[s["sample_id"]].get("skyra_verdict") == "Error")
+    ]
+    n_err_retry = sum(
+        1 for s in pending
+        if s["sample_id"] in completed_s2 and completed_s2[s["sample_id"]].get("skyra_verdict") == "Error"
+    )
 
     if worker_rank < 0:
         exited = len(samples) - len(escalated_queue)
         saved_pct = 100.0 * exited / max(1, len(samples))
+        err_msg = f" (incl. {n_err_retry} Error retries)" if n_err_retry > 0 else ""
         print(
             f"\n[STAGE 2 ROUTING] Total={len(samples)} | Stage-1 Exited Fake={exited} ({saved_pct:.1f}% GPU saved) | "
             f"Escalated to Skyra={len(escalated_queue)} (No-face={no_face_esc}) | "
-            f"Cached={len(escalated_queue) - len(pending)} | Pending={len(pending)}"
+            f"Cached={len(escalated_queue) - len(pending)} | Pending={len(pending)}{err_msg}"
         )
 
     if not pending:
@@ -402,6 +458,8 @@ def run_stage2(
                     cmd.append("--skyra-enhanced")
                 if run_skyra_on_all:
                     cmd.append("--run-skyra-on-all")
+                if retry_errors:
+                    cmd.append("--retry-errors")
                 if tiers_filter:
                     cmd.extend(["--tiers", *tiers_filter])
 
@@ -461,6 +519,9 @@ def run_stage2(
     t_start = time.time()
     with open(ckpt_file, "a", encoding="utf-8") as ck_f, open(reason_file, "a", encoding="utf-8") as r_f:
         for i, sample in enumerate(my_pending, start=1):
+            if not os.path.exists(sample["path"]):
+                logger.warning(f"[Skyra w{my_rank}] Missing video file '{sample['path']}' for {sample['sample_id']}. Skipping.")
+                continue
             res = skyra.predict_video(sample["path"])
             s2_rec = {
                 "sample_id": sample["sample_id"],
@@ -743,6 +804,7 @@ def run_evaluation(
             "scores": s1.get("scores", {}),
             "p_skyra": s2.get("p_skyra"),
             "skyra_verdict": s2.get("skyra_verdict"),
+            "skyra_artifacts": s2.get("artifacts", []),
         })
 
     results = evaluate_cascade_variants(merged, config=config)
@@ -815,6 +877,8 @@ def main():
     parser.add_argument("--skyra-workers", type=int, default=0, help="0=auto (2 workers when >=2 GPUs and --skyra-4bit).")
     parser.add_argument("--skyra-enhanced", action="store_true")
     parser.add_argument("--run-skyra-on-all", action="store_true", help="Run Skyra on all samples (ablation mode).")
+    parser.add_argument("--retry-errors", action="store_true",
+                        help="Re-evaluate Stage-2 videos whose cached skyra_verdict is 'Error'.")
     parser.add_argument("--worker-rank", type=int, default=-1, help=argparse.SUPPRESS)
     parser.add_argument("--worker-total", type=int, default=1, help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -860,6 +924,7 @@ def main():
             skyra_workers=args.skyra_workers,
             skyra_enhanced=args.skyra_enhanced,
             run_skyra_on_all=args.run_skyra_on_all,
+            retry_errors=args.retry_errors,
             worker_rank=args.worker_rank,
             worker_total=args.worker_total,
             manifest_path=args.manifest,

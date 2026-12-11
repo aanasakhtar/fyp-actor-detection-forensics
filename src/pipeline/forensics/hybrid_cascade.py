@@ -131,6 +131,7 @@ def combine_cascade_prediction(
     p_skyra: Optional[float],
     skyra_verdict: Optional[str] = None,
     t_skyra: float = 0.50,
+    skyra_artifacts: Optional[List[Any]] = None,
 ) -> Dict[str, Any]:
     """Combine Stage-1 and Stage-2 predictions into a unified score & decision."""
     norm_s1 = calibrate_to_half(p_stage1, t_stage1) if has_face else 0.0
@@ -145,10 +146,18 @@ def combine_cascade_prediction(
             "norm_skyra": 0.0,
         }
 
-    p_sk = float(p_skyra) if p_skyra is not None else 0.0
-    norm_sk = calibrate_to_half(p_sk, t_skyra) if p_skyra is not None else 0.0
-    if skyra_verdict == "Fake" and norm_sk < 0.50:
-        norm_sk = 0.5001
+    if skyra_verdict == "Error":
+        n_tags = len(skyra_artifacts) if skyra_artifacts else 0
+        if n_tags >= 1:
+            norm_sk = min(0.95, 0.70 + 0.08 * n_tags)
+        else:
+            # Truncated with zero grounded forgery tags -> abstain instead of injecting FP at 0.50
+            norm_sk = 0.0
+    else:
+        p_sk = float(p_skyra) if p_skyra is not None else 0.0
+        norm_sk = calibrate_to_half(p_sk, t_skyra) if p_skyra is not None else 0.0
+        if skyra_verdict == "Fake" and norm_sk < 0.50:
+            norm_sk = 0.5001
 
     cascade_score = round(float(max(norm_s1, norm_sk)), 6)
     cascade_pred = 1 if cascade_score >= 0.50 else 0
@@ -202,6 +211,7 @@ def _extract_record_fields(rec: Dict[str, Any]) -> Dict[str, Any]:
         "p_ensemble": float(p_ens) if p_ens is not None else 0.0,
         "p_skyra": float(p_skyra) if p_skyra is not None else None,
         "skyra_verdict": rec.get("skyra_verdict"),
+        "skyra_artifacts": rec.get("skyra_artifacts", rec.get("artifacts", [])) or [],
     }
 
 
@@ -259,6 +269,7 @@ def _score_cascade_variant(
             p_skyra=nr["p_skyra"],
             skyra_verdict=nr["skyra_verdict"],
             t_skyra=config.t_skyra,
+            skyra_artifacts=nr.get("skyra_artifacts"),
         )
         out.append({
             **nr,

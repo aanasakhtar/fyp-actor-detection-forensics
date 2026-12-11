@@ -25,6 +25,7 @@ if SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, SCRIPTS_DIR)
 
 from build_master_dataset import filter_zip_video_members  # noqa: E402
+from benchmark_hybrid_cascade import _merge_worker_shards, _import_resume_checkpoints, load_jsonl_checkpoint  # noqa: E402
 
 
 def test_calibrate_to_half_properties():
@@ -246,6 +247,52 @@ def test_benchmark_hybrid_cascade_eval_stage(tmp_path: Path):
     assert not any("mcc" in h.lower() for h in header)
 
 
+def test_combine_cascade_error_handling():
+    # Truncated Error with ZERO grounded artifact tags must abstain (norm_skyra=0.0, pred=0) instead of FP
+    no_art_err = combine_cascade_prediction(
+        p_stage1=0.20, t_stage1=0.885, has_face=True, escalated=True,
+        p_skyra=0.50, skyra_verdict="Error", skyra_artifacts=[],
+    )
+    assert no_art_err["cascade_pred"] == 0
+    assert no_art_err["norm_skyra"] == 0.0
+
+    # Truncated Error WITH grounded <type> artifact tags resolves cleanly as Fake >= 0.70
+    with_art_err = combine_cascade_prediction(
+        p_stage1=0.20, t_stage1=0.885, has_face=True, escalated=True,
+        p_skyra=0.50, skyra_verdict="Error", skyra_artifacts=[{"type": "Shape Distortion"}],
+    )
+    assert with_art_err["cascade_pred"] == 1
+    assert with_art_err["cascade_score"] >= 0.70
+    assert with_art_err["decided_by"] == "Stage2_Skyra_Rescue"
+
+
+def test_retry_errors_selection_and_shard_merge(tmp_path: Path):
+    resume_dir = tmp_path / "resume_src"
+    out_dir = tmp_path / "run_out"
+    resume_dir.mkdir()
+    out_dir.mkdir()
+
+    # Resume dir contains initial checkpoint with one Real and one truncated Error
+    (resume_dir / "stage2_checkpoint.jsonl").write_text(
+        json.dumps({"sample_id": "v1", "p_skyra": 0.002, "skyra_verdict": "Real", "artifacts": []}) + "\n"
+        + json.dumps({"sample_id": "v2", "p_skyra": 0.5, "skyra_verdict": "Error", "artifacts": []}) + "\n",
+        encoding="utf-8",
+    )
+    _import_resume_checkpoints(str(out_dir), str(resume_dir))
+
+    # Worker 0 re-evaluates only v2 and resolves Error -> Fake (0.95)
+    (out_dir / "stage2_worker_0.jsonl").write_text(
+        json.dumps({"sample_id": "v2", "p_skyra": 0.95, "skyra_verdict": "Fake", "artifacts": [{"type": "Texture Jittering"}]}) + "\n",
+        encoding="utf-8",
+    )
+    _merge_worker_shards(str(out_dir))
+
+    final_map = load_jsonl_checkpoint(str(out_dir / "stage2_checkpoint.jsonl"))
+    assert final_map["v1"]["skyra_verdict"] == "Real"
+    assert final_map["v2"]["skyra_verdict"] == "Fake"
+    assert final_map["v2"]["p_skyra"] == 0.95
+
+
 def test_kaggle_master_notebook_valid_nbformat():
     nb_path = os.path.join(REPO_ROOT, "notebooks", "kaggle_master_cascade_3x.ipynb")
     assert os.path.exists(nb_path)
@@ -259,3 +306,6 @@ def test_kaggle_master_notebook_valid_nbformat():
     assert "benchmark_hybrid_cascade.py" in joined
     assert "--preset 3x" in joined
     assert "--skyra-4bit" in joined
+    assert "--skyra-max-tokens 512" in joined
+    assert "--retry-errors" in joined
+    assert "--no-progress-meter" in joined
