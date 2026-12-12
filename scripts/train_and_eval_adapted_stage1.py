@@ -35,6 +35,7 @@ from pipeline.forensics.stage1_heads import (
     prob_to_logit,
     twin_view_consistency_loss,
     find_optimal_youden_threshold,
+    find_domain_balanced_youden_threshold,
     save_head_checkpoint,
 )
 from pipeline.utils.logging import get_logger
@@ -147,6 +148,13 @@ def _forward_head_batch(
     if model_name == "P2_Probe_Dual":
         dual_e = torch.cat([pe_e.float(), cl_e.float()], dim=-1)
         return model(dual_e, priors, qw, vm)
+    if model_name == "P3_Temporal_PE":
+        pe_f = pe_e.float()
+        deltas = compute_masked_emb_deltas_torch(pe_f, vm)
+        cues_pe = cues.clone()
+        # Zero out CLIP-specific temporal cue channels [clip_delta_norm=1, clip_cos=3, logit_clip=5, clip_prob_diff=7]
+        cues_pe[:, :, [1, 3, 5, 7]] = 0.0
+        return model(pe_f, deltas, cues_pe, priors[:, :, :1], qw, vm)
     if model_name == "P3_Temporal_Dual":
         dual_e = torch.cat([pe_e.float(), cl_e.float()], dim=-1)
         deltas = compute_masked_emb_deltas_torch(dual_e, vm)
@@ -159,8 +167,11 @@ def _build_balanced_sample_weights(
     train_indices: List[int],
 ) -> List[float]:
     """
-    Balance training draws 50/50 Real vs Fake, and uniformly across super-categories
-    (FS, FR, TF, T2V_Open) and Real domains (Celeb-real, YouTube-real, CivicBench-Real).
+    Balance training draws 50/50 Real vs Fake:
+      - Fake (0.50 total): equal share across Fake super-categories (FS, FR, TF, T2V_Open)
+      - Real (0.50 total): explicit domain shares (Celeb-real 0.50, CivicBench-Real 0.35,
+        YouTube-real 0.15) dynamically normalized across present Real domains so celebrity
+        interviews are never starved by broadcast/YouTube clips.
     """
     strata: List[str] = []
     counts: Dict[str, int] = {}
@@ -169,20 +180,35 @@ def _build_balanced_sample_weights(
         if is_fake_list[idx]:
             st = f"FAKE::{feats['super_category'][idx]}"
         else:
-            meth = str(feats["method"][idx])
-            st = f"REAL::{meth}" if "civic" in meth.lower() else "REAL::CELEB_YT"
+            meth = str(feats["method"][idx]).strip()
+            st = f"REAL::{meth}"
         strata.append(st)
         counts[st] = counts.get(st, 0) + 1
 
-    # Equal total weight to Real vs Fake, balanced evenly across sub-strata inside each class
-    n_fake_strata = max(1, len({s for s in strata if s.startswith("FAKE::")}))
-    n_real_strata = max(1, len({s for s in strata if s.startswith("REAL::")}))
+    fake_strata = sorted({s for s in strata if s.startswith("FAKE::")})
+    real_strata = sorted({s for s in strata if s.startswith("REAL::")})
+
+    def _real_prior(st_name: str) -> float:
+        low = st_name.lower()
+        if "celeb-real" in low or "celebreal" in low:
+            return 0.50
+        if "civic" in low:
+            return 0.35
+        if "youtube" in low:
+            return 0.15
+        return 0.25
+
+    real_share_raw = {rs: _real_prior(rs) for rs in real_strata}
+    real_share_sum = max(1e-8, sum(real_share_raw.values()))
+    real_share = {rs: v / real_share_sum for rs, v in real_share_raw.items()}
+
+    n_fake_strata = max(1, len(fake_strata))
     weights: List[float] = []
     for st in strata:
         if st.startswith("FAKE::"):
             weights.append(0.5 / (n_fake_strata * counts[st]))
         else:
-            weights.append(0.5 / (n_real_strata * counts[st]))
+            weights.append((0.5 * real_share[st]) / counts[st])
     return weights
 
 
@@ -279,10 +305,15 @@ def train_stage1_heads(
     specs = [
         ("P2_Probe_PE", "p2_probe_pe.pt", CompressionRobustProbe(input_dim=d_pe, num_prior_logits=1, hidden_dim=256, dropout=0.30), {"arch": "CompressionRobustProbe", "input_dim": d_pe, "num_prior_logits": 1, "hidden_dim": 256, "dropout": 0.30}),
         ("P2_Probe_Dual", "p2_probe_dual.pt", CompressionRobustProbe(input_dim=d_dual, num_prior_logits=2, hidden_dim=256, dropout=0.30), {"arch": "CompressionRobustProbe", "input_dim": d_dual, "num_prior_logits": 2, "hidden_dim": 256, "dropout": 0.30}),
+        ("P3_Temporal_PE", "p3_temporal_pe.pt", TemporalConsistencyHead(emb_dim=d_pe, cue_dim=NUM_TEMPORAL_CUES, num_prior_logits=1, d_model=256, dropout=0.25), {"arch": "TemporalConsistencyHead", "emb_dim": d_pe, "cue_dim": NUM_TEMPORAL_CUES, "num_prior_logits": 1, "d_model": 256, "dropout": 0.25}),
         ("P3_Temporal_Dual", "p3_temporal_dual.pt", TemporalConsistencyHead(emb_dim=d_dual, cue_dim=NUM_TEMPORAL_CUES, num_prior_logits=2, d_model=256, dropout=0.25), {"arch": "TemporalConsistencyHead", "emb_dim": d_dual, "cue_dim": NUM_TEMPORAL_CUES, "num_prior_logits": 2, "d_model": 256, "dropout": 0.25}),
     ]
 
     val_y = [1 if bool(train_feats["is_fake"][i].item()) else 0 for i in val_idx]
+    val_groups = [
+        str(train_feats["super_category"][i]) if bool(train_feats["is_fake"][i].item()) else str(train_feats["method"][i])
+        for i in val_idx
+    ]
     sample_weights = _build_balanced_sample_weights(train_feats, train_idx)
     y_train_all = train_feats["is_fake"].float()
 
@@ -356,15 +387,17 @@ def train_stage1_heads(
                 sel_auc = 0.5 * (mc["roc_auc"] + md["roc_auc"])
                 val_y_comb = val_y + val_y
                 val_p_comb = vp_clean.tolist() + vp_deg.tolist()
+                val_g_comb = val_groups + val_groups
             else:
                 md = mc
                 sel_auc = mc["roc_auc"]
                 val_y_comb = val_y
                 val_p_comb = vp_clean.tolist()
+                val_g_comb = val_groups
 
             if sel_auc > best_score:
                 best_score = sel_auc
-                best_t, t_stats = find_optimal_youden_threshold(val_y_comb, val_p_comb)
+                best_t, t_stats = find_domain_balanced_youden_threshold(val_y_comb, val_p_comb, val_g_comb)
                 best_state = {k: v.detach().cpu().clone() for k, v in model.state_dict().items()}
                 best_val_summary = {
                     "epoch": ep,
@@ -621,9 +654,12 @@ def evaluate_adapted_models(
             ("Cascade :: Baseline GenD (Ens) -> Skyra", "base_cas"),
             ("Cascade :: P2_Probe_PE -> Skyra", "p2_pe_cas"),
             ("Cascade :: P2_Probe_Dual -> Skyra", "p2_dual_cas"),
+            ("Cascade :: P3_Temporal_PE -> Skyra", "p3_pe_cas"),
             ("Cascade :: P3_Temporal_Dual -> Skyra", "p3_cas"),
             ("Stage1 :: Baseline GenD (Ens)", "base_s1"),
+            ("Stage1 :: P2_Probe_PE", "p2_pe_s1"),
             ("Stage1 :: P2_Probe_Dual", "p2_dual_s1"),
+            ("Stage1 :: P3_Temporal_PE", "p3_pe_s1"),
             ("Stage1 :: P3_Temporal_Dual", "p3_s1"),
         ]:
             if key in res_m:
@@ -677,7 +713,8 @@ def _save_dashboard_png(results: Dict[str, Any], out_png: str) -> None:
         ("Cascade :: Baseline GenD (Ens) -> Skyra", "Baseline Ens->Skyra", "#64748b"),
         ("Cascade :: P2_Probe_PE -> Skyra", "P2 Probe(PE)->Skyra", "#0284c7"),
         ("Cascade :: P2_Probe_Dual -> Skyra", "P2 Probe(Dual)->Skyra", "#2563eb"),
-        ("Cascade :: P3_Temporal_Dual -> Skyra", "P3 Temporal->Skyra", "#16a34a"),
+        ("Cascade :: P3_Temporal_PE -> Skyra", "P3 Temp(PE)->Skyra", "#059669"),
+        ("Cascade :: P3_Temporal_Dual -> Skyra", "P3 Temp(Dual)->Skyra", "#16a34a"),
     ]
     present = [(k, lbl, col) for k, lbl, col in cas_keys if k in ov]
     if not present:
@@ -738,12 +775,13 @@ def _save_dashboard_png(results: Dict[str, Any], out_png: str) -> None:
     xm = np.arange(len(shown))
     for i, (tag, lbl, col) in enumerate([
         ("base_cas_auroc", "Baseline Ens->Skyra", "#64748b"),
-        ("p2_dual_cas_auroc", "P2 Probe(Dual)->Skyra", "#2563eb"),
-        ("p3_cas_auroc", "P3 Temporal->Skyra", "#16a34a"),
+        ("p2_pe_cas_auroc", "P2 Probe(PE)->Skyra", "#0284c7"),
+        ("p3_pe_cas_auroc", "P3 Temp(PE)->Skyra", "#059669"),
+        ("p3_cas_auroc", "P3 Temp(Dual)->Skyra", "#16a34a"),
     ]):
         if shown and tag in pm_map[shown[0]]:
             vals = [pm_map[m][tag] for m in shown]
-            ax.bar(xm + (i - 1) * 0.26, vals, 0.26, label=lbl, color=col)
+            ax.bar(xm + (i - 1.5) * 0.20, vals, 0.20, label=lbl, color=col)
     ax.set_xticks(xm)
     ax.set_xticklabels(shown, rotation=30, ha="right", fontsize=8)
     ax.set_ylim(0.35, 1.02)
@@ -773,10 +811,11 @@ def print_summary_tables(results: Dict[str, Any]) -> None:
     print("  PER-TIER 2-STAGE CASCADE BREAKDOWN (BalAcc / RawAcc / AUROC)")
     print("=" * 100)
     cas_cols = [
-        ("Cascade :: Baseline GenD (Ens) -> Skyra", "Base Ens->Skyra"),
-        ("Cascade :: P2_Probe_PE -> Skyra", "P2 PE->Skyra"),
-        ("Cascade :: P2_Probe_Dual -> Skyra", "P2 Dual->Skyra"),
-        ("Cascade :: P3_Temporal_Dual -> Skyra", "P3 Temp->Skyra"),
+        ("Cascade :: Baseline GenD (Ens) -> Skyra", "Base"),
+        ("Cascade :: P2_Probe_PE -> Skyra", "P2_PE"),
+        ("Cascade :: P2_Probe_Dual -> Skyra", "P2_Dual"),
+        ("Cascade :: P3_Temporal_PE -> Skyra", "P3_PE"),
+        ("Cascade :: P3_Temporal_Dual -> Skyra", "P3_Dual"),
     ]
     for tier, td in results["per_tier"].items():
         parts = []

@@ -22,6 +22,7 @@ from .stage1_heads import (
     save_head_checkpoint,
     load_head_checkpoint,
     find_optimal_youden_threshold,
+    find_domain_balanced_youden_threshold,
 )
 from .hybrid_cascade import (
     HybridCascadeConfig,
@@ -54,6 +55,7 @@ __all__ = [
     "save_head_checkpoint",
     "load_head_checkpoint",
     "find_optimal_youden_threshold",
+    "find_domain_balanced_youden_threshold",
     "HybridCascadeConfig",
     "calibrate_to_half",
     "compute_stage1_score",

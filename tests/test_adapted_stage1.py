@@ -26,6 +26,7 @@ from pipeline.forensics.stage1_heads import (
     prob_to_logit,
     compute_temporal_cues,
     find_optimal_youden_threshold,
+    find_domain_balanced_youden_threshold,
 )
 from build_adapted_train_manifest import build_disjoint_train_val_records
 
@@ -151,6 +152,19 @@ def test_youden_threshold_no_mcc():
     assert 0.40 <= t <= 0.65
     assert summary["bal_acc"] == 1.0
     assert summary["roc_auc"] == 1.0
+    _assert_no_mcc(summary)
+
+
+def test_domain_balanced_youden_protects_smaller_real_domain():
+    # 10 low-score CivicBench-Real + 2 higher-score Celeb-real vs 6 Fakes:
+    # macro-domain Youden protects Celeb-real specificity equally against CivicBench-Real
+    y_true = [0] * 10 + [0] * 2 + [1] * 6
+    y_probs = [0.05] * 10 + [0.42, 0.44] + [0.60, 0.65, 0.70, 0.75, 0.80, 0.85]
+    groups = ["CivicBench-Real"] * 10 + ["Celeb-real"] * 2 + ["FR"] * 6
+    t, summary = find_domain_balanced_youden_threshold(y_true, y_probs, groups)
+    assert 0.44 < t < 0.60
+    assert summary["macro_tpr"] == 1.0
+    assert summary["macro_tnr"] == 1.0
     _assert_no_mcc(summary)
 
 
@@ -295,8 +309,11 @@ def test_p2_p3_heads_torch_and_end_to_end_eval(tmp_path):
     trained = train_stage1_heads(tr_f, output_dir=str(out_dir), epochs=3, batch_size=8, device="cpu")
     res = evaluate_adapted_models(te_f, trained, s2_cache, output_dir=str(out_dir), batch_size=8, device="cpu")
 
+    assert "Cascade :: P3_Temporal_PE -> Skyra" in res["overall"]
     assert "Cascade :: P3_Temporal_Dual -> Skyra" in res["overall"]
+    assert res["overall"]["Cascade :: P3_Temporal_PE -> Skyra"]["bal_acc"] >= 0.70
     assert res["overall"]["Cascade :: P3_Temporal_Dual -> Skyra"]["bal_acc"] >= 0.70
+    assert (out_dir / "p3_temporal_pe.pt").exists()
     assert (out_dir / "adapted_cascade_results.json").exists()
     assert (out_dir / "adapted_per_method_metrics.csv").exists()
     _assert_no_mcc(res)
@@ -316,3 +333,4 @@ def test_adapted_kaggle_notebook_valid_json():
     assert "extract_stage1_features.py" in full_src
     assert "train_and_eval_adapted_stage1.py" in full_src
     assert "--with-degraded-view" in full_src
+    assert "stage1_features_cache.zip" in full_src

@@ -177,8 +177,13 @@ def run_worker(
     pe_model = GenDPEDetector()
     clip_model = GenDCLIPDetector()
 
-    d_pe = int(pe_model.model.feature_extractor.get_features_dim()) if pe_model.model is not None else 1024
-    d_clip = int(clip_model.model.feature_extractor.get_features_dim()) if clip_model.model is not None else 1024
+    if detector._app is None:
+        raise RuntimeError(f"{prefix} SCRFD detector failed to initialize (refusing silent all-zero fallback).")
+    if pe_model.model is None or clip_model.model is None:
+        raise RuntimeError(f"{prefix} GenD backbone failed to load cleanly.")
+
+    d_pe = int(pe_model.model.feature_extractor.get_features_dim())
+    d_clip = int(clip_model.model.feature_extractor.get_features_dim())
     pe_size = pe_model.get_target_size()
     clip_size = clip_model.get_target_size()
 
@@ -210,6 +215,7 @@ def run_worker(
 
     t0 = time.time()
     processed = 0
+    faces_found = 0
     flush_interval = max(1, batch_videos) * 4
 
     for b_start in range(0, len(pending), max(1, batch_videos)):
@@ -327,6 +333,8 @@ def run_worker(
                     t_dcl_p[t_slot] = float(clip_probs_d[pos])
 
             cursor += k
+            if k > 0:
+                faces_found += 1
             rec_out: Dict[str, Any] = {
                 "has_face": k > 0,
                 "pe_embs": t_pe_e,
@@ -352,13 +360,32 @@ def run_worker(
             elapsed = time.time() - t0
             rate = processed / max(1e-3, elapsed)
             eta_m = ((len(pending) - processed) / max(1e-3, rate)) / 60.0
-            print(f"{prefix} {processed:5d}/{len(pending):5d} ({rate:.2f} vid/s | ETA: {eta_m:.1f} min)", flush=True)
+            cov = 100.0 * faces_found / max(1, processed)
+            print(f"{prefix} {processed:5d}/{len(pending):5d} ({rate:.2f} vid/s | Face Cov: {cov:.1f}% | ETA: {eta_m:.1f} min)", flush=True)
 
     del pe_model, clip_model, detector
     gc.collect()
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     return d_pe, d_clip
+
+
+def _prewarm_models() -> None:
+    """Download/unzip InsightFace and GenD model caches once in parent before multi-GPU spawn."""
+    from pipeline.detection.scrfd_detector import SCRFDDetector
+    from pipeline.forensics.pe_detector import GenDPEDetector
+    from pipeline.forensics.clip_detector import GenDCLIPDetector
+
+    print("[Feature Extractor] Pre-warming InsightFace + GenD caches cleanly before spawning GPUs...", flush=True)
+    det = SCRFDDetector(conf_threshold=0.50)
+    pe = GenDPEDetector(device="cpu")
+    cl = GenDCLIPDetector(device="cpu")
+    if det._app is None:
+        raise RuntimeError("Pre-warm failed: SCRFD detector could not initialize.")
+    if pe.model is None or cl.model is None:
+        raise RuntimeError("Pre-warm failed: GenD PE-L or CLIP-L could not initialize.")
+    del det, pe, cl
+    gc.collect()
 
 
 def main():
@@ -402,6 +429,7 @@ def main():
     num_workers = max(1, min(args.workers, max(1, n_gpus)))
 
     if num_workers > 1 and n_gpus >= 2:
+        _prewarm_models()
         print(f"\n[Feature Extractor] Launching {num_workers} parallel GPU workers over {len(samples)} videos...")
         procs = []
         threads = []

@@ -458,3 +458,68 @@ def find_optimal_youden_threshold(
         "tpr": round(float(tp / max(1, tp + fn)), 4),
         "tnr": round(float(tn / max(1, tn + fp)), 4),
     }
+
+
+def find_domain_balanced_youden_threshold(
+    y_true: List[int],
+    y_probs: List[float],
+    groups: List[str],
+) -> Tuple[float, Dict[str, float]]:
+    """
+    Macro-domain Youden calibration: sweeps validation probability midpoints to maximize
+    macro_J = mean(TPR across Fake categories) + mean(TNR across Real domains) - 1.
+    Prevents high-count compressed reals (CivicBench-Real) from washing out lower-count
+    real domains (Celeb-real / YouTube-real), returning strictly BalAcc/RawAcc/AUROC (no MCC).
+    """
+    yt = np.asarray(y_true, dtype=int)
+    yp = np.asarray(y_probs, dtype=float)
+    grp_arr = np.asarray(groups, dtype=object)
+
+    if len(yt) == 0 or len(np.unique(yt)) < 2 or len(grp_arr) != len(yt):
+        return find_optimal_youden_threshold(y_true, y_probs)
+
+    pos_groups = sorted({str(g) for g, y in zip(grp_arr, yt) if y == 1})
+    neg_groups = sorted({str(g) for g, y in zip(grp_arr, yt) if y == 0})
+    pos_masks = [(yt == 1) & (grp_arr == g) for g in pos_groups]
+    neg_masks = [(yt == 0) & (grp_arr == g) for g in neg_groups]
+
+    uniq = np.sort(np.unique(yp))
+    if len(uniq) == 1:
+        candidates = uniq
+    elif len(uniq) > 256:
+        candidates = np.quantile(yp, np.linspace(0.01, 0.99, 256))
+    else:
+        candidates = 0.5 * (uniq[:-1] + uniq[1:])
+
+    best_j = -2.0
+    best_cands: List[float] = []
+    for cand in candidates:
+        t = float(np.clip(cand, 1e-4, 1.0 - 1e-4))
+        preds = yp >= t
+        macro_tpr = float(np.mean([np.mean(preds[m]) for m in pos_masks])) if pos_masks else 0.0
+        macro_tnr = float(np.mean([np.mean(~preds[m]) for m in neg_masks])) if neg_masks else 0.0
+        j = macro_tpr + macro_tnr - 1.0
+        if j > best_j + 1e-9:
+            best_j = j
+            best_cands = [t]
+        elif abs(j - best_j) <= 1e-9:
+            best_cands.append(t)
+
+    best_t = float(0.5 * (min(best_cands) + max(best_cands))) if best_cands else 0.50
+    preds_best = yp >= best_t
+    macro_tpr_b = float(np.mean([np.mean(preds_best[m]) for m in pos_masks])) if pos_masks else 0.0
+    macro_tnr_b = float(np.mean([np.mean(~preds_best[m]) for m in neg_masks])) if neg_masks else 0.0
+
+    m = compute_forensic_metrics(yt.tolist(), yp.tolist(), threshold=best_t)
+    cm = m["confusion_matrix"]
+    tn, fp = cm[0][0], cm[0][1]
+    fn, tp = cm[1][0], cm[1][1]
+    return round(best_t, 5), {
+        "bal_acc": float(m["balanced_accuracy"]),
+        "raw_acc": float(m["accuracy"]),
+        "roc_auc": float(m["roc_auc"]),
+        "tpr": round(float(tp / max(1, tp + fn)), 4),
+        "tnr": round(float(tn / max(1, tn + fp)), 4),
+        "macro_tpr": round(macro_tpr_b, 4),
+        "macro_tnr": round(macro_tnr_b, 4),
+    }

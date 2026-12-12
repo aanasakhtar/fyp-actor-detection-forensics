@@ -2,6 +2,7 @@
 SCRFD Face Detector implementation using InsightFace / ONNX Runtime.
 """
 
+import os
 import numpy as np
 from typing import List, Optional, Tuple
 from .detection_utils import FaceDetection
@@ -30,6 +31,7 @@ class SCRFDDetector:
         try:
             import cv2
             from insightface.app import FaceAnalysis
+            os.makedirs(os.path.expanduser("~/.insightface/models"), exist_ok=True)
             providers = get_onnx_providers()
             ctx_id = 0 if "CUDAExecutionProvider" in providers else -1
             logger.info(f"Initializing InsightFace FaceAnalysis ({self.model_pack}) with ctx_id={ctx_id}, providers: {providers}")
