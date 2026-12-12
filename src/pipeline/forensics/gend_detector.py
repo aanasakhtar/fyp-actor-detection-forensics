@@ -3,7 +3,7 @@ Base GenD (Generalized Deepfake Detection) inference engine.
 """
 
 import numpy as np
-from typing import List, Optional, Dict, Any, Union
+from typing import List, Optional, Dict, Any, Union, Tuple
 from ..utils.logging import get_logger
 from ..utils.device import select_device
 
@@ -189,6 +189,96 @@ class BaseGenDDetector:
         except Exception as e:
             logger.error(f"Inference error in GenD ({self.repo_id}): {e}")
             return [0.0] * len(crop_images_bgr)
+
+    def _preprocess_pil_batch(self, chunk: List[Any]) -> Any:
+        """Convert a chunk of RGB PIL images into a model-ready GPU/CPU tensor batch."""
+        import torch
+
+        if hasattr(self.model, "feature_extractor") and hasattr(self.model.feature_extractor, "preprocess"):
+            return torch.stack([self.model.feature_extractor.preprocess(img) for img in chunk]).to(self.device)
+        if self.processor is not None and hasattr(self.processor, "preprocess"):
+            return torch.stack([self.processor.preprocess(img) for img in chunk]).to(self.device)
+        if self.processor is not None and hasattr(self.processor, "__call__"):
+            inputs = self.processor(images=chunk, return_tensors="pt")
+            return inputs["pixel_values"].to(self.device)
+
+        mean = np.array([0.48145466, 0.4578275, 0.40821073], dtype=np.float32)
+        std = np.array([0.26862954, 0.26130258, 0.27577711], dtype=np.float32)
+        batch = []
+        for img in chunk:
+            arr = np.array(img.resize((224, 224)), dtype=np.float32) / 255.0
+            normed = (arr - mean) / std
+            batch.append(normed.transpose(2, 0, 1))
+        return torch.tensor(np.stack(batch), dtype=torch.float32).to(self.device)
+
+    @staticmethod
+    def _logits_to_fake_probs(outputs: Any) -> List[float]:
+        """Extract binary p(Fake) probabilities from logits or model outputs."""
+        import torch
+
+        if hasattr(outputs, "logits"):
+            logits = outputs.logits
+        elif isinstance(outputs, torch.Tensor):
+            logits = outputs
+        elif hasattr(outputs, "logits_labels"):
+            logits = outputs.logits_labels
+        elif isinstance(outputs, (list, tuple)) and len(outputs) > 0:
+            logits = outputs[0]
+        else:
+            logits = outputs
+
+        probs = torch.softmax(logits.float(), dim=-1)
+        if probs.shape[-1] >= 2:
+            fake_probs = probs[:, 1].detach().cpu().numpy().tolist()
+        else:
+            fake_probs = probs[:, 0].detach().cpu().numpy().tolist()
+        return [float(p) for p in fake_probs]
+
+    def extract_embeddings_and_probs(
+        self,
+        crop_images_bgr: List[np.ndarray],
+        batch_size: int = 64,
+    ) -> Tuple[np.ndarray, List[float]]:
+        """
+        Extract penultimate backbone embeddings [N, D] and p(Fake) probabilities for BGR crops.
+        Returns (np.zeros((0, 0), float32), []) if model is unavailable or input is empty.
+        """
+        if not crop_images_bgr or self.model is None:
+            return np.zeros((0, 0), dtype=np.float32), []
+
+        try:
+            import torch
+            from PIL import Image
+            import cv2
+
+            pil_images = [Image.fromarray(cv2.cvtColor(c, cv2.COLOR_BGR2RGB)) for c in crop_images_bgr]
+            use_cuda = hasattr(self.device, "type") and self.device.type == "cuda"
+            all_embs: List[np.ndarray] = []
+            all_probs: List[float] = []
+
+            for start in range(0, len(pil_images), batch_size):
+                chunk = pil_images[start:start + batch_size]
+                tensors = self._preprocess_pil_batch(chunk)
+
+                with torch.no_grad():
+                    with torch.amp.autocast("cuda", enabled=use_cuda):
+                        if hasattr(self.model, "feature_extractor") and hasattr(self.model, "model"):
+                            feats = self.model.feature_extractor(tensors)
+                            logits = self.model.model(feats)
+                        else:
+                            logits = self.model(tensors)
+                            feats = logits
+
+                all_embs.append(feats.float().detach().cpu().numpy())
+                all_probs.extend(self._logits_to_fake_probs(logits))
+
+            if not all_embs:
+                return np.zeros((0, 0), dtype=np.float32), []
+            return np.concatenate(all_embs, axis=0).astype(np.float32), all_probs
+
+        except Exception as e:
+            logger.error(f"Embedding extraction error in GenD ({self.repo_id}): {e}")
+            return np.zeros((0, 0), dtype=np.float32), [0.0] * len(crop_images_bgr)
 
     @staticmethod
     def aggregate_scores(
