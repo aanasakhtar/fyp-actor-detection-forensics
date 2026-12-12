@@ -65,6 +65,16 @@ PRESETS: Dict[str, Dict[str, int]] = {
         "tier3b_per_model": 45,
         "tier4_max": 0,  # 0 = all 83
     },
+    "100_per_tech": {
+        "tier1_fakes": 150,
+        "tier1_celeb_real": 180,
+        "tier1_yt_real": 90,
+        "tier2_per_method": 100,
+        "tier3a_per_model": 100,
+        "tier3a_reals": 500,
+        "tier3b_per_model": 100,
+        "tier4_max": 0,
+    },
 }
 
 CIVICBENCH_MODELS: List[Tuple[str, str]] = [
@@ -202,12 +212,56 @@ def _sample_deterministic(items: List[Any], count: int, seed: int) -> List[Any]:
     return [items[i] for i in chosen_idx]
 
 
+def select_superset_items(
+    all_items: List[Any],
+    key_fn,
+    prior_keys: Optional[Set[str]],
+    target_count: int,
+    seed: int,
+) -> List[Any]:
+    """
+    Preserve all items whose key is in `prior_keys` first (to enable 100% cache reuse
+    from a smaller benchmark manifest), then top up deterministically to `target_count`.
+    """
+    if target_count <= 0 or len(all_items) <= target_count:
+        return list(all_items)
+    if not prior_keys:
+        return _sample_deterministic(all_items, target_count, seed)
+
+    kept = sorted([it for it in all_items if key_fn(it) in prior_keys], key=key_fn)
+    if len(kept) >= target_count:
+        return kept[:target_count]
+
+    kept_set = {key_fn(it) for it in kept}
+    remaining = [it for it in all_items if key_fn(it) not in kept_set]
+    need = target_count - len(kept)
+    extra = _sample_deterministic(remaining, need, seed + 1000)
+    return kept + extra
+
+
+def _load_prior_basenames_by_method(extend_manifest_path: str) -> Dict[str, Set[str]]:
+    """Load lowercased basenames per method (and '__all__' per tier) from a prior manifest."""
+    mapping: Dict[str, Set[str]] = {}
+    if not extend_manifest_path or not os.path.exists(extend_manifest_path):
+        return mapping
+    with open(extend_manifest_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    samples = data.get("samples", data) if isinstance(data, dict) else data
+    for s in samples:
+        meth = str(s.get("method", ""))
+        bn = os.path.basename(str(s.get("path", "")).replace("\\", "/")).lower()
+        if meth and bn:
+            mapping.setdefault(meth, set()).add(bn)
+    return mapping
+
+
 def collect_tier1_celebdf_v2(
     celebdf_v2_dir: str,
     n_fakes: int,
     n_celeb_real: int,
     n_yt_real: int,
     seed: int = 42,
+    prior_by_method: Optional[Dict[str, Set[str]]] = None,
 ) -> Tuple[List[Dict[str, Any]], Set[str], Set[str]]:
     """
     Sample Tier 1 (Celeb-DF v2) strictly from the 30% Held-Out Identity Split
@@ -226,9 +280,28 @@ def collect_tier1_celebdf_v2(
     test_yt_real = sorted([s for s in test_s if (not s.is_fake) and "youtube" in s.method.lower()], key=lambda x: x.path)
     test_fakes = sorted([s for s in test_s if s.is_fake], key=lambda x: x.path)
 
-    picked_celeb_real = _sample_deterministic(test_celeb_real, n_celeb_real, seed + 101)
-    picked_yt_real = _sample_deterministic(test_yt_real, n_yt_real, seed + 102)
-    picked_fakes = _sample_deterministic(test_fakes, n_fakes, seed + 103)
+    p_map = prior_by_method or {}
+    picked_celeb_real = select_superset_items(
+        test_celeb_real,
+        key_fn=lambda s: os.path.basename(s.path).lower(),
+        prior_keys=p_map.get("Celeb-real"),
+        target_count=n_celeb_real,
+        seed=seed + 101,
+    )
+    picked_yt_real = select_superset_items(
+        test_yt_real,
+        key_fn=lambda s: os.path.basename(s.path).lower(),
+        prior_keys=p_map.get("YouTube-real"),
+        target_count=n_yt_real,
+        seed=seed + 102,
+    )
+    picked_fakes = select_superset_items(
+        test_fakes,
+        key_fn=lambda s: os.path.basename(s.path).lower(),
+        prior_keys=p_map.get("Celeb-synthesis"),
+        target_count=n_fakes,
+        seed=seed + 103,
+    )
 
     out: List[Dict[str, Any]] = []
     used_real_basenames: Set[str] = set()
@@ -258,6 +331,7 @@ def collect_tier2_celebdf_pp(
     fakes_per_method: int,
     exclude_real_basenames: Set[str],
     seed: int = 42,
+    prior_by_method: Optional[Dict[str, Set[str]]] = None,
 ) -> List[Dict[str, Any]]:
     """Collect controlled samples across all 21 Celeb-DF++ manipulation methods."""
     if not celebdf_pp_dir or not os.path.exists(celebdf_pp_dir):
@@ -276,10 +350,17 @@ def collect_tier2_celebdf_pp(
             if bname not in exclude_real_basenames:
                 extra_reals.append(s)
 
+    p_map = prior_by_method or {}
     out: List[Dict[str, Any]] = []
     for m_idx, (method, items) in enumerate(sorted(by_method.items())):
         items_sorted = sorted(items, key=lambda x: x.path)
-        picked = _sample_deterministic(items_sorted, fakes_per_method, seed + 200 + m_idx)
+        picked = select_superset_items(
+            items_sorted,
+            key_fn=lambda s: os.path.basename(s.path).lower(),
+            prior_keys=p_map.get(method),
+            target_count=fakes_per_method,
+            seed=seed + 200 + m_idx,
+        )
         for s in picked:
             out.append({
                 "sample_id": f"T2::{s.sample_id}",
@@ -320,6 +401,7 @@ def download_civicbench_subset(
     n_reals: int,
     seed: int = 42,
     max_workers: int = 8,
+    prior_by_method: Optional[Dict[str, Set[str]]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Download balanced controlled subset from kurbanintelligencelab/CivicBench (public/ungated)
@@ -332,13 +414,22 @@ def download_civicbench_subset(
 
     download_tasks: List[Tuple[str, str, Dict[str, Any]]] = []
 
+    p_map = prior_by_method or {}
     # 1. Real public-figure speech/YouTube clips
     if n_reals > 0:
         real_tree = _fetch_json_with_retry(f"{api_base}/videos/real?limit=1000")
         real_files = sorted([x["path"] for x in real_tree if x.get("type") == "file" and x["path"].lower().endswith(".mp4")])
         yt_first = [p for p in real_files if "/ia_yt_" in p]
-        pool_real = yt_first if len(yt_first) >= n_reals else real_files
-        picked_reals = _sample_deterministic(pool_real, n_reals, seed + 300)
+        non_yt = [p for p in real_files if "/ia_yt_" not in p]
+        prior_real = p_map.get("CivicBench-Real", set())
+        pool_real = yt_first if len(yt_first) >= n_reals else (yt_first + non_yt)
+        picked_reals = select_superset_items(
+            pool_real,
+            key_fn=lambda p: os.path.basename(p).lower(),
+            prior_keys=prior_real,
+            target_count=n_reals,
+            seed=seed + 300,
+        )
         for rel_p in picked_reals:
             local_p = os.path.join(cb_root, "real", os.path.basename(rel_p))
             download_tasks.append((
@@ -362,7 +453,13 @@ def download_civicbench_subset(
             continue
         gen_tree = _fetch_json_with_retry(f"{api_base}/videos/generated/{folder}?limit=1000")
         gen_files = sorted([x["path"] for x in gen_tree if x.get("type") == "file" and x["path"].lower().endswith(".mp4")])
-        picked_gen = _sample_deterministic(gen_files, fakes_per_model, seed + 310 + m_idx)
+        picked_gen = select_superset_items(
+            gen_files,
+            key_fn=lambda p: os.path.basename(p).lower(),
+            prior_keys=p_map.get(display_name),
+            target_count=fakes_per_model,
+            seed=seed + 310 + m_idx,
+        )
         for rel_p in picked_gen:
             local_p = os.path.join(cb_root, "generated", folder, os.path.basename(rel_p))
             download_tasks.append((
@@ -576,13 +673,14 @@ def print_master_inventory(samples: List[Dict[str, Any]]) -> None:
 
 def main():
     parser = argparse.ArgumentParser(description="Build 4-tier controlled master deepfake benchmark manifest.")
-    parser.add_argument("--preset", type=str, default="3x", choices=["smoke", "1x", "3x"],
-                        help="Sample size preset ('3x' = ~2,100 videos, '1x' = ~800 videos, 'smoke' = ~118 videos).")
+    parser.add_argument("--preset", type=str, default="3x", choices=["smoke", "1x", "3x", "100_per_tech"],
+                        help="Sample size preset ('100_per_tech' = ~4,320 videos, '3x' = ~2,100, '1x' = ~800, 'smoke' = ~118).")
     parser.add_argument("--celebdf-v2-dir", type=str, default="auto", help="Celeb-DF v2 directory or 'auto'.")
     parser.add_argument("--celebdf-pp-dir", type=str, default="/tmp/celebdf_pp", help="Celeb-DF++ extracted directory.")
     parser.add_argument("--wild-dir", type=str, default="auto", help="Curated samplevids_fyp directory or 'auto'.")
     parser.add_argument("--download-dir", type=str, default="", help="Cache dir for HF Tier 3A/3B videos (defaults to <output-dir>/hf_downloads).")
     parser.add_argument("--output-dir", type=str, default="/tmp/master_benchmark", help="Output directory for master_manifest.json.")
+    parser.add_argument("--extend-manifest", type=str, default="", help="Optional prior master_manifest.json to preserve as a strict subset.")
     parser.add_argument("--skip-tiers", nargs="*", default=[], choices=["tier1", "tier2", "tier3a", "tier3b", "tier4"],
                         help="Optional tiers to skip.")
     parser.add_argument("--tier1-fakes", type=int, default=-1)
@@ -616,6 +714,9 @@ def main():
 
     all_samples: List[Dict[str, Any]] = []
     excluded_reals: Set[str] = set()
+    prior_by_method = _load_prior_basenames_by_method(args.extend_manifest)
+    if prior_by_method:
+        logger.info(f"Extending prior manifest '{args.extend_manifest}' across {len(prior_by_method)} methods (strict superset).")
 
     if "tier1" not in skip:
         t1_samples, train_names, used_names = collect_tier1_celebdf_v2(
@@ -624,6 +725,7 @@ def main():
             n_celeb_real=cfg["tier1_celeb_real"],
             n_yt_real=cfg["tier1_yt_real"],
             seed=args.seed,
+            prior_by_method=prior_by_method,
         )
         all_samples.extend(t1_samples)
         excluded_reals |= train_names | used_names
@@ -635,6 +737,7 @@ def main():
                 fakes_per_method=cfg["tier2_per_method"],
                 exclude_real_basenames=excluded_reals,
                 seed=args.seed,
+                prior_by_method=prior_by_method,
             )
         )
 
@@ -646,6 +749,7 @@ def main():
                 n_reals=cfg["tier3a_reals"],
                 seed=args.seed,
                 max_workers=args.download_workers,
+                prior_by_method=prior_by_method,
             )
         )
 

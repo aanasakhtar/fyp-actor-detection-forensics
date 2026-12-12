@@ -141,6 +141,7 @@ def run_worker(
     max_anchors: int,
     pair_stride: int,
     with_degraded: bool,
+    pe_only: bool,
     batch_videos: int,
     worker_id: int,
     num_workers: int,
@@ -175,17 +176,17 @@ def run_worker(
 
     detector = SCRFDDetector(conf_threshold=0.50)
     pe_model = GenDPEDetector()
-    clip_model = GenDCLIPDetector()
+    clip_model = None if pe_only else GenDCLIPDetector()
 
     if detector._app is None:
         raise RuntimeError(f"{prefix} SCRFD detector failed to initialize (refusing silent all-zero fallback).")
-    if pe_model.model is None or clip_model.model is None:
+    if pe_model.model is None or ((not pe_only) and clip_model.model is None):
         raise RuntimeError(f"{prefix} GenD backbone failed to load cleanly.")
 
     d_pe = int(pe_model.model.feature_extractor.get_features_dim())
-    d_clip = int(clip_model.model.feature_extractor.get_features_dim())
+    d_clip = 0 if pe_only else int(clip_model.model.feature_extractor.get_features_dim())
     pe_size = pe_model.get_target_size()
-    clip_size = clip_model.get_target_size()
+    clip_size = None if pe_only else clip_model.get_target_size()
 
     if not pending:
         return d_pe, d_clip
@@ -263,12 +264,17 @@ def run_worker(
                 c_pe = align_face_gend(frame.image_bgr, primary.landmarks_5, target_size=pe_size, scale=1.30)
                 if c_pe is None:
                     c_pe = crop_context_face(frame.image_bgr, primary.bbox, expansion_factor=1.30, target_size=pe_size)
-                c_clip = align_face_gend(frame.image_bgr, primary.landmarks_5, target_size=clip_size, scale=1.30)
-                if c_clip is None:
-                    c_clip = crop_context_face(frame.image_bgr, primary.bbox, expansion_factor=1.30, target_size=clip_size)
-
-                if c_pe is None or c_clip is None:
+                if c_pe is None:
                     continue
+
+                if not pe_only and clip_size is not None:
+                    c_clip = align_face_gend(frame.image_bgr, primary.landmarks_5, target_size=clip_size, scale=1.30)
+                    if c_clip is None:
+                        c_clip = crop_context_face(frame.image_bgr, primary.bbox, expansion_factor=1.30, target_size=clip_size)
+                    if c_clip is None:
+                        continue
+                else:
+                    c_clip = None
 
                 q_wt = compute_frame_quality_weight(
                     frame.image_bgr, primary.bbox, primary.confidence, primary.landmarks_5
@@ -283,10 +289,12 @@ def run_worker(
                 valid_mask[t_idx] = True
 
                 pe_crops_clean.append(c_pe)
-                clip_crops_clean.append(c_clip)
+                if c_clip is not None:
+                    clip_crops_clean.append(c_clip)
                 if with_degraded and deg_params is not None:
                     pe_crops_deg.append(apply_social_media_degradation(c_pe, params=deg_params))
-                    clip_crops_deg.append(apply_social_media_degradation(c_clip, params=deg_params))
+                    if c_clip is not None:
+                        clip_crops_deg.append(apply_social_media_degradation(c_clip, params=deg_params))
                 slot_indices.append(t_idx)
 
             batch_slot_info.append({
@@ -299,11 +307,17 @@ def run_worker(
             })
 
         pe_embs_c, pe_probs_c = pe_model.extract_embeddings_and_probs(pe_crops_clean, batch_size=64) if pe_crops_clean else (np.zeros((0, d_pe), np.float32), [])
-        clip_embs_c, clip_probs_c = clip_model.extract_embeddings_and_probs(clip_crops_clean, batch_size=64) if clip_crops_clean else (np.zeros((0, d_clip), np.float32), [])
+        if (not pe_only) and clip_model is not None and clip_crops_clean:
+            clip_embs_c, clip_probs_c = clip_model.extract_embeddings_and_probs(clip_crops_clean, batch_size=64)
+        else:
+            clip_embs_c, clip_probs_c = np.zeros((0, d_clip), np.float32), []
 
         if with_degraded:
             pe_embs_d, pe_probs_d = pe_model.extract_embeddings_and_probs(pe_crops_deg, batch_size=64) if pe_crops_deg else (np.zeros((0, d_pe), np.float32), [])
-            clip_embs_d, clip_probs_d = clip_model.extract_embeddings_and_probs(clip_crops_deg, batch_size=64) if clip_crops_deg else (np.zeros((0, d_clip), np.float32), [])
+            if (not pe_only) and clip_model is not None and clip_crops_deg:
+                clip_embs_d, clip_probs_d = clip_model.extract_embeddings_and_probs(clip_crops_deg, batch_size=64)
+            else:
+                clip_embs_d, clip_probs_d = np.zeros((0, d_clip), np.float32), []
 
         cursor = 0
         for info in batch_slot_info:
@@ -323,14 +337,16 @@ def run_worker(
             for offset, t_slot in enumerate(info["slot_indices"]):
                 pos = cursor + offset
                 t_pe_e[t_slot] = torch.from_numpy(pe_embs_c[pos]).half()
-                t_cl_e[t_slot] = torch.from_numpy(clip_embs_c[pos]).half()
                 t_pe_p[t_slot] = float(pe_probs_c[pos])
-                t_cl_p[t_slot] = float(clip_probs_c[pos])
+                if not pe_only:
+                    t_cl_e[t_slot] = torch.from_numpy(clip_embs_c[pos]).half()
+                    t_cl_p[t_slot] = float(clip_probs_c[pos])
                 if with_degraded:
                     t_dpe_e[t_slot] = torch.from_numpy(pe_embs_d[pos]).half()
-                    t_dcl_e[t_slot] = torch.from_numpy(clip_embs_d[pos]).half()
                     t_dpe_p[t_slot] = float(pe_probs_d[pos])
-                    t_dcl_p[t_slot] = float(clip_probs_d[pos])
+                    if not pe_only:
+                        t_dcl_e[t_slot] = torch.from_numpy(clip_embs_d[pos]).half()
+                        t_dcl_p[t_slot] = float(clip_probs_d[pos])
 
             cursor += k
             if k > 0:
@@ -370,7 +386,7 @@ def run_worker(
     return d_pe, d_clip
 
 
-def _prewarm_models() -> None:
+def _prewarm_models(pe_only: bool = False) -> None:
     """Download/unzip InsightFace and GenD model caches once in parent before multi-GPU spawn."""
     from pipeline.detection.scrfd_detector import SCRFDDetector
     from pipeline.forensics.pe_detector import GenDPEDetector
@@ -379,11 +395,11 @@ def _prewarm_models() -> None:
     print("[Feature Extractor] Pre-warming InsightFace + GenD caches cleanly before spawning GPUs...", flush=True)
     det = SCRFDDetector(conf_threshold=0.50)
     pe = GenDPEDetector(device="cpu")
-    cl = GenDCLIPDetector(device="cpu")
+    cl = None if pe_only else GenDCLIPDetector(device="cpu")
     if det._app is None:
         raise RuntimeError("Pre-warm failed: SCRFD detector could not initialize.")
-    if pe.model is None or cl.model is None:
-        raise RuntimeError("Pre-warm failed: GenD PE-L or CLIP-L could not initialize.")
+    if pe.model is None or ((not pe_only) and cl.model is None):
+        raise RuntimeError("Pre-warm failed: GenD backbone could not initialize.")
     del det, pe, cl
     gc.collect()
 
@@ -395,6 +411,7 @@ def main():
     parser.add_argument("--max-anchors", type=int, default=8, help="Temporal anchors (total frames = 2 * max_anchors = 16).")
     parser.add_argument("--pair-stride", type=int, default=2, help="Frame stride inside each temporal pair.")
     parser.add_argument("--with-degraded-view", action="store_true", help="Also extract video-consistent social-media degraded twin view.")
+    parser.add_argument("--pe-only", action="store_true", help="Extract PE-L only (skip CLIP-L for ~40%% faster extraction).")
     parser.add_argument("--batch-videos", type=int, default=16)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--worker-id", type=int, default=-1)
@@ -416,6 +433,7 @@ def main():
             max_anchors=args.max_anchors,
             pair_stride=args.pair_stride,
             with_degraded=args.with_degraded_view,
+            pe_only=args.pe_only,
             batch_videos=args.batch_videos,
             worker_id=args.worker_id,
             num_workers=max(1, args.num_workers),
@@ -429,7 +447,7 @@ def main():
     num_workers = max(1, min(args.workers, max(1, n_gpus)))
 
     if num_workers > 1 and n_gpus >= 2:
-        _prewarm_models()
+        _prewarm_models(pe_only=args.pe_only)
         print(f"\n[Feature Extractor] Launching {num_workers} parallel GPU workers over {len(samples)} videos...")
         procs = []
         threads = []
@@ -449,6 +467,8 @@ def main():
             ]
             if args.with_degraded_view:
                 cmd.append("--with-degraded-view")
+            if args.pe_only:
+                cmd.append("--pe-only")
             p = subprocess.Popen(
                 cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
             )
@@ -471,6 +491,7 @@ def main():
             max_anchors=args.max_anchors,
             pair_stride=args.pair_stride,
             with_degraded=args.with_degraded_view,
+            pe_only=args.pe_only,
             batch_videos=args.batch_videos,
             worker_id=0,
             num_workers=1,
@@ -479,7 +500,7 @@ def main():
 
     # Merge all shards into <output_dir>/features.pt
     merged_records: Dict[str, Dict[str, Any]] = {}
-    d_pe, d_clip = 1024, 1024
+    d_pe, d_clip = 1024, (0 if args.pe_only else 1024)
     for rank in range(num_workers):
         shard_p = os.path.join(args.output_dir, f"shard_{rank}.pt")
         if os.path.exists(shard_p):

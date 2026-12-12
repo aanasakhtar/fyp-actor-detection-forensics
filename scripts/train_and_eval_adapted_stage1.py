@@ -299,15 +299,19 @@ def train_stage1_heads(
         cues_deg, priors_deg = cues_clean, priors_clean
 
     d_pe = int(train_feats["d_pe"])
-    d_clip = int(train_feats["d_clip"])
+    d_clip = int(train_feats.get("d_clip", 0))
+    has_clip = d_clip > 0
     d_dual = d_pe + d_clip
 
     specs = [
         ("P2_Probe_PE", "p2_probe_pe.pt", CompressionRobustProbe(input_dim=d_pe, num_prior_logits=1, hidden_dim=256, dropout=0.30), {"arch": "CompressionRobustProbe", "input_dim": d_pe, "num_prior_logits": 1, "hidden_dim": 256, "dropout": 0.30}),
-        ("P2_Probe_Dual", "p2_probe_dual.pt", CompressionRobustProbe(input_dim=d_dual, num_prior_logits=2, hidden_dim=256, dropout=0.30), {"arch": "CompressionRobustProbe", "input_dim": d_dual, "num_prior_logits": 2, "hidden_dim": 256, "dropout": 0.30}),
         ("P3_Temporal_PE", "p3_temporal_pe.pt", TemporalConsistencyHead(emb_dim=d_pe, cue_dim=NUM_TEMPORAL_CUES, num_prior_logits=1, d_model=256, dropout=0.25), {"arch": "TemporalConsistencyHead", "emb_dim": d_pe, "cue_dim": NUM_TEMPORAL_CUES, "num_prior_logits": 1, "d_model": 256, "dropout": 0.25}),
-        ("P3_Temporal_Dual", "p3_temporal_dual.pt", TemporalConsistencyHead(emb_dim=d_dual, cue_dim=NUM_TEMPORAL_CUES, num_prior_logits=2, d_model=256, dropout=0.25), {"arch": "TemporalConsistencyHead", "emb_dim": d_dual, "cue_dim": NUM_TEMPORAL_CUES, "num_prior_logits": 2, "d_model": 256, "dropout": 0.25}),
     ]
+    if has_clip:
+        specs.extend([
+            ("P2_Probe_Dual", "p2_probe_dual.pt", CompressionRobustProbe(input_dim=d_dual, num_prior_logits=2, hidden_dim=256, dropout=0.30), {"arch": "CompressionRobustProbe", "input_dim": d_dual, "num_prior_logits": 2, "hidden_dim": 256, "dropout": 0.30}),
+            ("P3_Temporal_Dual", "p3_temporal_dual.pt", TemporalConsistencyHead(emb_dim=d_dual, cue_dim=NUM_TEMPORAL_CUES, num_prior_logits=2, d_model=256, dropout=0.25), {"arch": "TemporalConsistencyHead", "emb_dim": d_dual, "cue_dim": NUM_TEMPORAL_CUES, "num_prior_logits": 2, "d_model": 256, "dropout": 0.25}),
+        ])
 
     val_y = [1 if bool(train_feats["is_fake"][i].item()) else 0 for i in val_idx]
     val_groups = [
@@ -472,7 +476,20 @@ def evaluate_adapted_models(
     stage1_thresh: Dict[str, float] = {}
 
     has_face_arr = test_feats["has_face"].bool().numpy()
-    if baseline_s1_cache:
+    has_clip = int(test_feats.get("d_clip", 0)) > 0
+    pe_p = test_feats["pe_probs"].float().numpy()
+    cl_p = test_feats["clip_probs"].float().numpy()
+    qw = test_feats["quality_weights"].float().numpy()
+    vm = test_feats["valid_mask"].bool().numpy()
+
+    base_pe = np.zeros((n,), dtype=np.float32)
+    for i in range(n):
+        if has_face_arr[i] and vm[i].any():
+            w = qw[i, vm[i]]
+            w = w / np.maximum(1e-6, w.sum())
+            base_pe[i] = float(np.sum(w * pe_p[i, vm[i]]))
+
+    if baseline_s1_cache and len(baseline_s1_cache) == n:
         base_ens = np.zeros((n,), dtype=np.float32)
         for i, sid in enumerate(test_feats["sample_id"]):
             rec = baseline_s1_cache.get(sid)
@@ -480,11 +497,8 @@ def evaluate_adapted_models(
                 sc = rec.get("scores", {})
                 base_ens[i] = float(sc.get("GenD (Ensemble)", 0.0))
         stage1_probs["Baseline GenD (Ens)"] = base_ens
-    else:
-        pe_p = test_feats["pe_probs"].float().numpy()
-        cl_p = test_feats["clip_probs"].float().numpy()
-        qw = test_feats["quality_weights"].float().numpy()
-        vm = test_feats["valid_mask"].bool().numpy()
+        stage1_thresh["Baseline GenD (Ens)"] = 0.885
+    elif has_clip:
         ens = np.zeros((n,), dtype=np.float32)
         for i in range(n):
             if has_face_arr[i] and vm[i].any():
@@ -492,7 +506,10 @@ def evaluate_adapted_models(
                 w = w / np.maximum(1e-6, w.sum())
                 ens[i] = float(np.sum(w * 0.5 * (pe_p[i, vm[i]] + cl_p[i, vm[i]])))
         stage1_probs["Baseline GenD (Ens)"] = ens
-    stage1_thresh["Baseline GenD (Ens)"] = 0.885
+        stage1_thresh["Baseline GenD (Ens)"] = 0.885
+    else:
+        stage1_probs["Baseline GenD (PE-L)"] = base_pe
+        stage1_thresh["Baseline GenD (PE-L)"] = 0.903
 
     for model_name, art in trained_artifacts.items():
         probs = _predict_dataset_probs(
@@ -652,11 +669,13 @@ def evaluate_adapted_models(
         }
         for key, tag in [
             ("Cascade :: Baseline GenD (Ens) -> Skyra", "base_cas"),
+            ("Cascade :: Baseline GenD (PE-L) -> Skyra", "base_cas"),
             ("Cascade :: P2_Probe_PE -> Skyra", "p2_pe_cas"),
             ("Cascade :: P2_Probe_Dual -> Skyra", "p2_dual_cas"),
             ("Cascade :: P3_Temporal_PE -> Skyra", "p3_pe_cas"),
             ("Cascade :: P3_Temporal_Dual -> Skyra", "p3_cas"),
             ("Stage1 :: Baseline GenD (Ens)", "base_s1"),
+            ("Stage1 :: Baseline GenD (PE-L)", "base_s1"),
             ("Stage1 :: P2_Probe_PE", "p2_pe_s1"),
             ("Stage1 :: P2_Probe_Dual", "p2_dual_s1"),
             ("Stage1 :: P3_Temporal_PE", "p3_pe_s1"),
@@ -681,6 +700,30 @@ def evaluate_adapted_models(
 
     if output_dir:
         os.makedirs(output_dir, exist_ok=True)
+        for head_key, out_name in [
+            ("P3_Temporal_PE", "stage1_predictions_p3_pe.jsonl"),
+            ("P2_Probe_PE", "stage1_predictions_p2_pe.jsonl"),
+        ]:
+            if head_key in stage1_probs:
+                p_vec = stage1_probs[head_key]
+                t_val = stage1_thresh[head_key]
+                pred_p = os.path.join(output_dir, out_name)
+                with open(pred_p, "w", encoding="utf-8") as pf:
+                    for idx, row in enumerate(meta_rows):
+                        ps1 = float(p_vec[idx]) if row["has_face"] else 0.0
+                        pf.write(json.dumps({
+                            "sample_id": row["sample_id"],
+                            "tier": row["tier"],
+                            "method": row["method"],
+                            "super_category": row["super_category"],
+                            "is_fake": row["is_fake"],
+                            "has_face": row["has_face"],
+                            "p_stage1": round(ps1, 6),
+                            "t_stage1": round(float(t_val), 5),
+                            "escalate_to_stage2": bool((not row["has_face"]) or (ps1 < t_val)),
+                            "p_base_pe": round(float(base_pe[idx]), 6),
+                        }) + "\n")
+
         with open(os.path.join(output_dir, "adapted_cascade_results.json"), "w", encoding="utf-8") as jf:
             json.dump(results, jf, indent=2)
         if per_method:
@@ -711,6 +754,7 @@ def _save_dashboard_png(results: Dict[str, Any], out_png: str) -> None:
 
     cas_keys = [
         ("Cascade :: Baseline GenD (Ens) -> Skyra", "Baseline Ens->Skyra", "#64748b"),
+        ("Cascade :: Baseline GenD (PE-L) -> Skyra", "Baseline PE->Skyra", "#64748b"),
         ("Cascade :: P2_Probe_PE -> Skyra", "P2 Probe(PE)->Skyra", "#0284c7"),
         ("Cascade :: P2_Probe_Dual -> Skyra", "P2 Probe(Dual)->Skyra", "#2563eb"),
         ("Cascade :: P3_Temporal_PE -> Skyra", "P3 Temp(PE)->Skyra", "#059669"),
@@ -812,6 +856,7 @@ def print_summary_tables(results: Dict[str, Any]) -> None:
     print("=" * 100)
     cas_cols = [
         ("Cascade :: Baseline GenD (Ens) -> Skyra", "Base"),
+        ("Cascade :: Baseline GenD (PE-L) -> Skyra", "Base_PE"),
         ("Cascade :: P2_Probe_PE -> Skyra", "P2_PE"),
         ("Cascade :: P2_Probe_Dual -> Skyra", "P2_Dual"),
         ("Cascade :: P3_Temporal_PE -> Skyra", "P3_PE"),
@@ -847,7 +892,7 @@ def main():
     parser = argparse.ArgumentParser(description="Train P2/P3 adapted Stage-1 heads and evaluate 2-stage cascade.")
     parser.add_argument("--train-features", type=str, required=True)
     parser.add_argument("--test-features", type=str, required=True)
-    parser.add_argument("--stage2-checkpoint", type=str, required=True, help="Cached Zip 2 stage2_checkpoint.jsonl.")
+    parser.add_argument("--stage2-checkpoint", type=str, default="", help="Optional cached stage2_checkpoint.jsonl.")
     parser.add_argument("--baseline-stage1-checkpoint", type=str, default="", help="Optional Zip 2 stage1_checkpoint.jsonl.")
     parser.add_argument("--output-dir", type=str, default="/kaggle/working/results/adapted_stage1_p2_p3")
     parser.add_argument("--epochs", type=int, default=35)
