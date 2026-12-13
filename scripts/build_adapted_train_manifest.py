@@ -77,6 +77,22 @@ def extract_test_exclusions(test_manifest_path: str) -> Tuple[Set[str], Set[str]
     return test_sample_ids, test_basenames, test_celeb_v2_ids
 
 
+def extract_test_method_basenames(test_manifest_path: str) -> Set[Tuple[str, str]]:
+    """Return lowercased `(method, basename)` pairs present in the canonical test manifest."""
+    with open(test_manifest_path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    samples = data.get("samples", data) if isinstance(data, dict) else data
+    pairs: Set[Tuple[str, str]] = set()
+    for s in samples:
+        p = str(s.get("path", ""))
+        if p:
+            pairs.add((
+                str(s.get("method", "")).strip().lower(),
+                os.path.basename(p.replace("\\", "/")).lower(),
+            ))
+    return pairs
+
+
 def assign_train_val_splits(
     records: List[Dict[str, Any]],
     val_ratio: float = 0.15,
@@ -143,6 +159,7 @@ def build_disjoint_train_val_records(
     val_ratio: float = 0.15,
     download_workers: int = 8,
     skip_civicbench: bool = False,
+    reuse_non_pp_manifest: str = "",
     seed: int = 42,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
@@ -150,10 +167,41 @@ def build_disjoint_train_val_records(
     and Celeb-DF v2 held-out test identities, and excluding WildYT / AIGVDBench entirely.
     """
     test_ids, test_basenames, test_v2_ids = extract_test_exclusions(test_manifest_path)
+    test_method_basenames = extract_test_method_basenames(test_manifest_path)
     records: List[Dict[str, Any]] = []
 
+    reused_non_pp = bool(reuse_non_pp_manifest and os.path.exists(reuse_non_pp_manifest))
+    if reused_non_pp:
+        with open(reuse_non_pp_manifest, "r", encoding="utf-8") as f:
+            prev_data = json.load(f)
+        prev_samples = prev_data.get("samples", prev_data) if isinstance(prev_data, dict) else prev_data
+        reused_v2, reused_cb = 0, 0
+        for r in prev_samples:
+            tier = r.get("tier")
+            if tier not in {"Train_CelebDFv2", "Train_CivicBench"}:
+                continue
+            rec = {
+                "sample_id": r["sample_id"],
+                "tier": tier,
+                "source_dataset": r.get("source_dataset", "Unknown"),
+                "method": r.get("method", "Unknown"),
+                "super_category": r.get("super_category", "Unknown"),
+                "is_fake": bool(r.get("is_fake", False)),
+                "path": r.get("path", ""),
+                "media_type": r.get("media_type", "video"),
+            }
+            records.append(rec)
+            if tier == "Train_CelebDFv2":
+                reused_v2 += 1
+            else:
+                reused_cb += 1
+        logger.info(
+            f"[Reuse Prior Non-PP Manifest] Loaded {reused_v2} Train_CelebDFv2 + "
+            f"{reused_cb} Train_CivicBench records verbatim (skipping Source 1 & Source 3)."
+        )
+
     # 1. Celeb-DF v2 (70% train split only + strict basename & identity exclusion)
-    if celebdf_v2_dir and os.path.exists(celebdf_v2_dir):
+    if (not reused_non_pp) and celebdf_v2_dir and os.path.exists(celebdf_v2_dir):
         loader_v2 = MultiMethodDatasetLoader(celebdf_v2_dir, dataset_type="auto")
         train_v2, _ = loader_v2.get_train_test_splits(loader_v2.samples, train_ratio=0.70, seed=42)
 
@@ -187,21 +235,36 @@ def build_disjoint_train_val_records(
             f"{len(picked_v2_fakes)} Fakes (0 overlap with held-out identities)."
         )
 
-    # 2. Celeb-DF++ (21 methods, fake videos strictly disjoint by basename from test_manifest)
+    # 2. Celeb-DF++ (21 methods, strictly disjoint per (method, basename); prefers globally unused basenames first)
     if celebdf_pp_dir and os.path.exists(celebdf_pp_dir) and celeb_pp_per_method > 0:
         loader_pp = MultiMethodDatasetLoader(celebdf_pp_dir, dataset_type="celebdf_pp")
-        by_method: Dict[str, List[MultiMethodSample]] = {}
+        strict_by_method: Dict[str, List[MultiMethodSample]] = {}
+        fallback_by_method: Dict[str, List[MultiMethodSample]] = {}
+        all_pp_methods: Set[str] = set()
         for s in sorted(loader_pp.samples, key=lambda x: x.path):
             if not s.is_fake:
                 continue
+            all_pp_methods.add(s.method)
             bn = os.path.basename(s.path.replace("\\", "/")).lower()
-            if bn in test_basenames or s.sample_id in test_ids:
+            mkey = (s.method.strip().lower(), bn)
+            if mkey in test_method_basenames or s.sample_id in test_ids or f"TR_T2::{s.sample_id}" in test_ids:
                 continue
-            by_method.setdefault(s.method, []).append(s)
+            if bn not in test_basenames:
+                strict_by_method.setdefault(s.method, []).append(s)
+            else:
+                fallback_by_method.setdefault(s.method, []).append(s)
 
-        pp_count = 0
-        for m_idx, (method, items) in enumerate(sorted(by_method.items())):
-            picked = _sample_deterministic(items, celeb_pp_per_method, seed + 200 + m_idx)
+        pp_count, strict_count, fallback_count = 0, 0, 0
+        for m_idx, method in enumerate(sorted(all_pp_methods)):
+            s_pool = strict_by_method.get(method, [])
+            f_pool = fallback_by_method.get(method, [])
+            picked = _sample_deterministic(s_pool, celeb_pp_per_method, seed + 200 + m_idx)
+            strict_count += len(picked)
+            deficit = celeb_pp_per_method - len(picked)
+            if deficit > 0 and f_pool:
+                extra = _sample_deterministic(f_pool, deficit, seed + 300 + m_idx)
+                picked.extend(extra)
+                fallback_count += len(extra)
             for s in picked:
                 records.append({
                     "sample_id": f"TR_T2::{s.sample_id}",
@@ -215,11 +278,12 @@ def build_disjoint_train_val_records(
                 })
                 pp_count += 1
         logger.info(
-            f"[Train Source 2: Celeb-DF++] Selected {pp_count} disjoint fakes across {len(by_method)} methods."
+            f"[Train Source 2: Celeb-DF++] Selected {pp_count} disjoint fakes across {len(all_pp_methods)} methods "
+            f"(globally-unused-basename={strict_count}, method-disjoint-topup={fallback_count})."
         )
 
     # 3. CivicBench (Open Reals + Open T2V fakes strictly disjoint by basename from test_manifest)
-    if not skip_civicbench and (civic_reals > 0 or civic_per_model > 0):
+    if (not reused_non_pp) and (not skip_civicbench) and (civic_reals > 0 or civic_per_model > 0):
         dl_dir = download_dir or "/tmp/adapted_train_downloads"
         cb_root = os.path.join(dl_dir, "civicbench")
         os.makedirs(cb_root, exist_ok=True)
@@ -302,9 +366,21 @@ def build_disjoint_train_val_records(
 
     # Final hard zero-leakage invariant checks
     train_val_records = assign_train_val_splits(records, val_ratio=val_ratio, seed=seed)
-    tr_basenames = {os.path.basename(r["path"].replace("\\", "/")).lower() for r in train_val_records}
+    non_pp_basenames = {
+        os.path.basename(r["path"].replace("\\", "/")).lower()
+        for r in train_val_records
+        if r.get("tier") != "Train_CelebDFpp"
+    }
+    tr_method_basenames = {
+        (
+            str(r.get("method", "")).strip().lower(),
+            os.path.basename(r["path"].replace("\\", "/")).lower(),
+        )
+        for r in train_val_records
+    }
     tr_ids = {r["sample_id"] for r in train_val_records}
-    assert tr_basenames.isdisjoint(test_basenames), "LEAKAGE ERROR: Overlapping basenames with test manifest!"
+    assert non_pp_basenames.isdisjoint(test_basenames), "LEAKAGE ERROR: Overlapping non-PP basenames with test manifest!"
+    assert tr_method_basenames.isdisjoint(test_method_basenames), "LEAKAGE ERROR: Overlapping (method, basename) with test manifest!"
     assert tr_ids.isdisjoint(test_ids), "LEAKAGE ERROR: Overlapping sample_ids with test manifest!"
     assert all(r["tier"] not in {"Tier4_WildYT", "Tier3B_AIGVDBench"} for r in train_val_records), (
         "LEAKAGE ERROR: Tier 4 WildYT / Tier 3B AIGVDBench must never enter training!"
@@ -317,6 +393,7 @@ def build_disjoint_train_val_records(
         "real_count": sum(1 for r in train_val_records if not r["is_fake"]),
         "fake_count": sum(1 for r in train_val_records if r["is_fake"]),
         "excluded_test_basenames": len(test_basenames),
+        "excluded_test_method_basenames": len(test_method_basenames),
         "excluded_celeb_v2_test_ids": len(test_v2_ids),
     }
     return train_val_records, stats
@@ -360,6 +437,12 @@ def main():
     parser.add_argument("--val-ratio", type=float, default=0.15)
     parser.add_argument("--download-workers", type=int, default=8)
     parser.add_argument("--skip-civicbench", action="store_true")
+    parser.add_argument(
+        "--reuse-non-pp-manifest",
+        type=str,
+        default="",
+        help="Optional prior train_manifest JSON from which Train_CelebDFv2 and Train_CivicBench records are reused verbatim.",
+    )
     parser.add_argument("--seed", type=int, default=42)
     args = parser.parse_args()
 
@@ -379,6 +462,7 @@ def main():
         val_ratio=args.val_ratio,
         download_workers=args.download_workers,
         skip_civicbench=args.skip_civicbench,
+        reuse_non_pp_manifest=args.reuse_non_pp_manifest,
         seed=args.seed,
     )
     print_train_inventory(records)

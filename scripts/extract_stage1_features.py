@@ -163,16 +163,23 @@ def run_worker(
     my_samples = [s for i, s in enumerate(samples) if (i % num_workers) == worker_id]
 
     cached: Dict[str, Dict[str, Any]] = {}
+    shard_d_pe: int = 1024
+    shard_d_clip: int = 0 if pe_only else 1024
     if os.path.exists(shard_path):
         try:
             payload = torch.load(shard_path, map_location="cpu", weights_only=False)
             cached = payload.get("records", {})
+            shard_d_pe = int(payload.get("d_pe", shard_d_pe))
+            shard_d_clip = int(payload.get("d_clip", shard_d_clip))
         except Exception as e:
             logger.warning(f"[Worker {worker_id}] Could not reload shard '{shard_path}': {e}")
 
     pending = [s for s in my_samples if s["sample_id"] not in cached]
     prefix = f"[Extract w{worker_id}]"
     print(f"{prefix} Assigned={len(my_samples)} | Cached={len(my_samples) - len(pending)} | Pending={len(pending)}", flush=True)
+
+    if not pending:
+        return shard_d_pe, shard_d_clip
 
     detector = SCRFDDetector(conf_threshold=0.50)
     pe_model = GenDPEDetector()
@@ -187,9 +194,6 @@ def run_worker(
     d_clip = 0 if pe_only else int(clip_model.model.feature_extractor.get_features_dim())
     pe_size = pe_model.get_target_size()
     clip_size = None if pe_only else clip_model.get_target_size()
-
-    if not pending:
-        return d_pe, d_clip
 
     def _detect_face(img_bgr: np.ndarray, f_idx: int, ts_sec: float) -> Optional[FaceDetection]:
         dets = detector.detect_frame(img_bgr, f_idx, ts_sec)
@@ -404,6 +408,90 @@ def _prewarm_models(pe_only: bool = False) -> None:
     gc.collect()
 
 
+def seed_shards_from_features(
+    seed_features_path: str,
+    samples: List[Dict[str, Any]],
+    output_dir: str,
+    num_workers: int,
+    seq_len: int,
+    pe_only: bool,
+    with_degraded: bool,
+) -> int:
+    """
+    Populate `shard_{rank}.pt` files from an existing stacked `features.pt` cache so
+    only newly added `sample_id`s need GPU feature extraction.
+    """
+    if not seed_features_path or not os.path.exists(seed_features_path):
+        return 0
+
+    import torch
+
+    payload = torch.load(seed_features_path, map_location="cpu", weights_only=False)
+    seed_seq = int(payload.get("seq_len", -1))
+    seed_d_clip = int(payload.get("d_clip", 0))
+    seed_deg = bool(payload.get("with_degraded_view", False))
+    if seed_seq != int(seq_len) or (seed_d_clip == 0) != bool(pe_only) or seed_deg != bool(with_degraded):
+        logger.warning(
+            f"[Seed Features] Skipping cache '{seed_features_path}' due to incompatible shape/mode "
+            f"(seq={seed_seq} vs {seq_len}, d_clip={seed_d_clip} vs pe_only={pe_only}, deg={seed_deg} vs {with_degraded})."
+        )
+        return 0
+
+    seed_sids = payload.get("sample_id", [])
+    sid_to_idx = {sid: idx for idx, sid in enumerate(seed_sids)}
+    d_pe = int(payload.get("d_pe", 1024))
+    d_clip = seed_d_clip
+
+    total_seeded = 0
+    nw = max(1, int(num_workers))
+    for rank in range(nw):
+        my_sids = [s["sample_id"] for i, s in enumerate(samples) if (i % nw) == rank]
+        shard_p = os.path.join(output_dir, f"shard_{rank}.pt")
+        records: Dict[str, Dict[str, Any]] = {}
+        if os.path.exists(shard_p):
+            try:
+                existing = torch.load(shard_p, map_location="cpu", weights_only=False)
+                records = existing.get("records", {})
+            except Exception as e:
+                logger.warning(f"[Seed Features] Could not reload '{shard_p}': {e}")
+
+        added = 0
+        for sid in my_sids:
+            if sid in records:
+                continue
+            idx = sid_to_idx.get(sid)
+            if idx is None:
+                continue
+            rec: Dict[str, Any] = {
+                "has_face": bool(payload["has_face"][idx].item()),
+                "pe_embs": payload["pe_embs"][idx].clone(),
+                "clip_embs": payload["clip_embs"][idx].clone(),
+                "pe_probs": payload["pe_probs"][idx].clone(),
+                "clip_probs": payload["clip_probs"][idx].clone(),
+                "bboxes": payload["bboxes"][idx].clone(),
+                "timestamps": payload["timestamps"][idx].clone(),
+                "quality_weights": payload["quality_weights"][idx].clone(),
+                "valid_mask": payload["valid_mask"][idx].clone(),
+            }
+            if with_degraded:
+                rec["deg_pe_embs"] = payload["deg_pe_embs"][idx].clone()
+                rec["deg_clip_embs"] = payload["deg_clip_embs"][idx].clone()
+                rec["deg_pe_probs"] = payload["deg_pe_probs"][idx].clone()
+                rec["deg_clip_probs"] = payload["deg_clip_probs"][idx].clone()
+            records[sid] = rec
+            added += 1
+
+        if added > 0:
+            _save_atomic_torch({"d_pe": d_pe, "d_clip": d_clip, "records": records}, shard_p)
+            total_seeded += added
+
+    logger.info(
+        f"[Seed Features] Seeded {total_seeded}/{len(samples)} sample records from '{seed_features_path}' "
+        f"into {nw} shard(s); pending GPU extraction={len(samples) - total_seeded} (or existing shards)."
+    )
+    return total_seeded
+
+
 def main():
     parser = argparse.ArgumentParser(description="Extract Stage-1 GenD paired-temporal features across GPUs.")
     parser.add_argument("--manifest", type=str, required=True, help="Path to train or master test manifest JSON.")
@@ -412,6 +500,7 @@ def main():
     parser.add_argument("--pair-stride", type=int, default=2, help="Frame stride inside each temporal pair.")
     parser.add_argument("--with-degraded-view", action="store_true", help="Also extract video-consistent social-media degraded twin view.")
     parser.add_argument("--pe-only", action="store_true", help="Extract PE-L only (skip CLIP-L for ~40%% faster extraction).")
+    parser.add_argument("--seed-features", type=str, default="", help="Optional existing features.pt cache to pre-populate shards.")
     parser.add_argument("--batch-videos", type=int, default=16)
     parser.add_argument("--workers", type=int, default=2)
     parser.add_argument("--worker-id", type=int, default=-1)
@@ -446,7 +535,32 @@ def main():
     n_gpus = torch.cuda.device_count() if torch.cuda.is_available() else 0
     num_workers = max(1, min(args.workers, max(1, n_gpus)))
 
-    if num_workers > 1 and n_gpus >= 2:
+    if args.seed_features:
+        seed_shards_from_features(
+            seed_features_path=args.seed_features,
+            samples=samples,
+            output_dir=args.output_dir,
+            num_workers=num_workers,
+            seq_len=seq_len,
+            pe_only=args.pe_only,
+            with_degraded=args.with_degraded_view,
+        )
+
+    # Check if all samples are already present across shards (skip model prewarm/spawn cleanly)
+    cached_sids = set()
+    for rank in range(num_workers):
+        sp = os.path.join(args.output_dir, f"shard_{rank}.pt")
+        if os.path.exists(sp):
+            try:
+                pl = torch.load(sp, map_location="cpu", weights_only=False)
+                cached_sids.update(pl.get("records", {}).keys())
+            except Exception:
+                pass
+    pending_total = sum(1 for s in samples if s["sample_id"] not in cached_sids)
+
+    if pending_total == 0:
+        print(f"[Feature Extractor] All {len(samples)} samples already cached in shards -> skipping GPU workers.")
+    elif num_workers > 1 and n_gpus >= 2:
         _prewarm_models(pe_only=args.pe_only)
         print(f"\n[Feature Extractor] Launching {num_workers} parallel GPU workers over {len(samples)} videos...")
         procs = []

@@ -177,3 +177,163 @@ def test_100x_kaggle_notebooks_valid_and_on_scale_100x_branch():
         for marker in required:
             assert marker in src, f"Missing {marker!r} in {nb_name}"
         assert "samplevids" not in code_src.lower(), f"WildYT code reference found in {nb_name}"
+
+
+def test_celebdf_pp_cross_method_disjoint_and_reuse_non_pp(tmp_path):
+    from build_adapted_train_manifest import build_disjoint_train_val_records
+
+    v2_root = tmp_path / "celeb-df-v2"
+    (v2_root / "Celeb-real").mkdir(parents=True, exist_ok=True)
+    (v2_root / "Celeb-synthesis").mkdir(parents=True, exist_ok=True)
+
+    pp_root = tmp_path / "celebdf_pp" / "Celeb-synthesis"
+    shared_names = [f"vid_{i}.mp4" for i in range(6)]
+    for meth in ("SadTalker", "EchoMimic"):
+        d = pp_root / meth
+        d.mkdir(parents=True, exist_ok=True)
+        for fn in shared_names:
+            (d / fn).write_bytes(b"fake_mp4")
+
+    # Globally all 6 basenames appear in Test, but disjoint per (method, basename)!
+    test_samples = [
+        {
+            "sample_id": f"T2::SadTalker/vid_{i}",
+            "tier": "Tier2_CelebDFpp",
+            "method": "SadTalker",
+            "super_category": "TF",
+            "is_fake": True,
+            "path": str(pp_root / "SadTalker" / f"vid_{i}.mp4"),
+        }
+        for i in (0, 1, 2)
+    ] + [
+        {
+            "sample_id": f"T2::EchoMimic/vid_{i}",
+            "tier": "Tier2_CelebDFpp",
+            "method": "EchoMimic",
+            "super_category": "TF",
+            "is_fake": True,
+            "path": str(pp_root / "EchoMimic" / f"vid_{i}.mp4"),
+        }
+        for i in (3, 4, 5)
+    ]
+    tm_path = tmp_path / "master_manifest.json"
+    tm_path.write_text(json.dumps({"samples": test_samples}), encoding="utf-8")
+
+    prior_tr = tmp_path / "prior_train_manifest.json"
+    prior_tr.write_text(json.dumps({
+        "samples": [
+            {
+                "sample_id": "TR_T1::Celeb-real/id99_0000",
+                "tier": "Train_CelebDFv2",
+                "source_dataset": "Celeb-DF v2",
+                "method": "Celeb-real",
+                "super_category": "Real",
+                "is_fake": False,
+                "path": str(v2_root / "Celeb-real" / "id99_0000.mp4"),
+                "media_type": "video",
+            },
+            {
+                "sample_id": "TR_T3A::CivicBench-Real::cb_1.mp4",
+                "tier": "Train_CivicBench",
+                "source_dataset": "CivicBench",
+                "method": "CivicBench-Real",
+                "super_category": "Real",
+                "is_fake": False,
+                "path": "/tmp/cb_1.mp4",
+                "media_type": "video",
+            },
+            {
+                "sample_id": "TR_T2::OLD_ONLY_12",
+                "tier": "Train_CelebDFpp",
+                "source_dataset": "Celeb-DF++",
+                "method": "EDTalk",
+                "super_category": "TF",
+                "is_fake": True,
+                "path": "/tmp/old_edtalk.mp4",
+                "media_type": "video",
+            },
+        ]
+    }), encoding="utf-8")
+
+    records, stats = build_disjoint_train_val_records(
+        test_manifest_path=str(tm_path),
+        celebdf_v2_dir=str(v2_root),
+        celebdf_pp_dir=str(tmp_path / "celebdf_pp"),
+        celeb_pp_per_method=3,
+        skip_civicbench=True,
+        reuse_non_pp_manifest=str(prior_tr),
+        val_ratio=0.15,
+        seed=42,
+    )
+    pp_recs = [r for r in records if r["tier"] == "Train_CelebDFpp"]
+    non_pp_recs = [r for r in records if r["tier"] != "Train_CelebDFpp"]
+    assert len(pp_recs) == 6
+    assert {os.path.basename(r["path"]) for r in pp_recs if r["method"] == "SadTalker"} == {"vid_3.mp4", "vid_4.mp4", "vid_5.mp4"}
+    assert {os.path.basename(r["path"]) for r in pp_recs if r["method"] == "EchoMimic"} == {"vid_0.mp4", "vid_1.mp4", "vid_2.mp4"}
+    assert {r["sample_id"] for r in non_pp_recs} == {
+        "TR_T1::Celeb-real/id99_0000",
+        "TR_T3A::CivicBench-Real::cb_1.mp4",
+    }
+    assert stats["total"] == 8
+
+
+def test_seed_shards_from_features_torch(tmp_path):
+    torch = pytest.importorskip("torch")
+    from extract_stage1_features import seed_shards_from_features, _merge_shard_records
+
+    n_seed, seq, d_pe = 4, 6, 8
+    torch.manual_seed(11)
+    seed_payload = {
+        "seq_len": seq,
+        "d_pe": d_pe,
+        "d_clip": 0,
+        "with_degraded_view": True,
+        "sample_id": [f"S_{i}" for i in range(n_seed)],
+        "tier": ["Train_CelebDFv2"] * n_seed,
+        "source_dataset": ["Synthetic"] * n_seed,
+        "method": ["Celeb-real"] * n_seed,
+        "super_category": ["Real"] * n_seed,
+        "split": ["train"] * n_seed,
+        "is_fake": torch.zeros(n_seed, dtype=torch.bool),
+        "has_face": torch.tensor([True, True, False, True], dtype=torch.bool),
+        "pe_embs": torch.randn(n_seed, seq, d_pe).half(),
+        "clip_embs": torch.zeros(n_seed, seq, 0, dtype=torch.float16),
+        "pe_probs": torch.rand(n_seed, seq),
+        "clip_probs": torch.zeros(n_seed, seq, dtype=torch.float32),
+        "bboxes": torch.rand(n_seed, seq, 4),
+        "timestamps": torch.arange(seq, dtype=torch.float32).unsqueeze(0).repeat(n_seed, 1),
+        "quality_weights": torch.ones(n_seed, seq),
+        "valid_mask": torch.ones(n_seed, seq, dtype=torch.bool),
+        "deg_pe_embs": torch.randn(n_seed, seq, d_pe).half(),
+        "deg_clip_embs": torch.zeros(n_seed, seq, 0, dtype=torch.float16),
+        "deg_pe_probs": torch.rand(n_seed, seq),
+        "deg_clip_probs": torch.zeros(n_seed, seq, dtype=torch.float32),
+    }
+    seed_path = tmp_path / "prior_train.pt"
+    torch.save(seed_payload, seed_path)
+
+    samples = [
+        {"sample_id": f"S_{i}", "tier": "Train_CelebDFv2", "method": "Celeb-real", "super_category": "Real", "is_fake": False, "split": "train"}
+        for i in range(6)
+    ]
+    out_dir = tmp_path / "shards"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    seeded = seed_shards_from_features(
+        seed_features_path=str(seed_path),
+        samples=samples,
+        output_dir=str(out_dir),
+        num_workers=2,
+        seq_len=seq,
+        pe_only=True,
+        with_degraded=True,
+    )
+    assert seeded == 4
+    sh0 = torch.load(out_dir / "shard_0.pt", map_location="cpu", weights_only=False)
+    sh1 = torch.load(out_dir / "shard_1.pt", map_location="cpu", weights_only=False)
+    assert set(sh0["records"].keys()) == {"S_0", "S_2"}
+    assert set(sh1["records"].keys()) == {"S_1", "S_3"}
+    merged_records = {**sh0["records"], **sh1["records"]}
+    stacked = _merge_shard_records(samples[:4], merged_records, seq_len=seq, d_pe=d_pe, d_clip=0, with_degraded=True)
+    assert torch.allclose(stacked["pe_embs"].float(), seed_payload["pe_embs"].float())
+    assert torch.allclose(stacked["deg_pe_embs"].float(), seed_payload["deg_pe_embs"].float())
+    assert torch.equal(stacked["has_face"], seed_payload["has_face"])
