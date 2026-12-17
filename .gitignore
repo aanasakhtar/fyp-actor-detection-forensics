@@ -125,3 +125,4 @@ Desktop.ini
 
 # Prototype runtime data (uploads, evidence, SQLite)
 prototype/data/
+scraper/video_storage/

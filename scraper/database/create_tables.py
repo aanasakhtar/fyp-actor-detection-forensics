@@ -23,6 +23,8 @@ STEPS = [
     "ALTER TABLE videos ADD COLUMN IF NOT EXISTS local_path TEXT",
     "ALTER TABLE videos ADD COLUMN IF NOT EXISTS media_url TEXT",
     "ALTER TABLE videos DROP CONSTRAINT IF EXISTS videos_video_id_key",
+    # link to the monitoring prototype's analysis job (collector.send_to_analysis)
+    "ALTER TABLE videos ADD COLUMN IF NOT EXISTS analysis_job_id INTEGER",
     "CREATE UNIQUE INDEX IF NOT EXISTS videos_source_video_uq ON videos (source, video_id)",
     "CREATE INDEX IF NOT EXISTS videos_status_idx ON videos (status)",
     """CREATE TABLE IF NOT EXISTS source_status (

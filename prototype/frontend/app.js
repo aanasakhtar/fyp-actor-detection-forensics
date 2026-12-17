@@ -262,6 +262,9 @@ function renderJob(j) {
             <dt>File</dt><dd>${esc(v.original_name || "–")}</dd>
             ${r.video ? `<dt>Video</dt><dd>${r.video.width}×${r.video.height}, ${fmt(r.video.duration_sec, 1)} s, ${fmt(r.video.fps, 1)} fps</dd>
             <dt>Sampling</dt><dd>${r.video.sampled_frames} frames (${esc(r.video.sampling)})</dd>` : ""}
+            ${v.discovered_at ? `<dt>Discovered</dt><dd>${esc(v.discovered_at)}</dd>` : ""}
+            ${Object.entries(v.extra || {}).filter(([k, x]) => x !== null && x !== "" && k !== "collector_row_id").map(([k, x]) =>
+              `<dt>${esc(k.replace(/_/g, " "))}</dt><dd>${/^https?:/.test(String(x)) ? `<a href="${esc(x)}" target="_blank" rel="noopener noreferrer">${esc(x)}</a>` : esc(x)}</dd>`).join("")}
             <dt>Submitted</dt><dd>${fmtDate(v.created_at)}</dd>
           </dl></div>
         ${r.model_status ? modelPanel(r) : ""}

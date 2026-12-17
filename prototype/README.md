@@ -141,11 +141,27 @@ No benchmark or accuracy figures are claimed by this prototype.
   accounts, roles, payments or notifications.
 * One analysis job runs at a time in a background thread; jobs survive a restart.
 
-## Connecting a scraper
+## Connecting the scraper
 
-See [docs/SCRAPER_ADAPTER.md](docs/SCRAPER_ADAPTER.md). In short: the scraper saves a permitted video into an
-ingest folder and calls `POST /api/ingest` (or `submit_candidate()` in Python) with the file path, source ID,
-URL, title, publisher and discovery query. It joins the same queue as manual uploads.
+The collector in `scraper/` (YouTube via yt-dlp, Instagram and Facebook via Apify) is connected through
+`scraper/collector/send_to_analysis.py`, which posts each downloaded video to `POST /api/ingest` and writes the
+case number and outcome back into the collector's PostgreSQL `videos` table. Full chain:
+
+```bash
+FYP_INGEST_ROOTS="$PWD/scraper/video_storage" ./prototype/run.sh      # repository root
+cd scraper
+python -m database.create_tables
+python -m collector.discover "actor name" -p youtube instagram facebook
+python -m collector.admin download --all
+python -m collector.send_to_analysis run --wait
+```
+
+Discovered videos appear in **Monitoring** with intake `collector/<platform>` and their platform, channel and
+publication details on the case page. The intake contract for any other adapter is in
+[docs/SCRAPER_ADAPTER.md](docs/SCRAPER_ADAPTER.md).
+
+Collector requirements: PostgreSQL, `pip install -r scraper/requirements.txt`, network access to the platforms,
+and an `APIFY_TOKEN` (paid Apify account) for Instagram and Facebook search.
 
 ## Layout
 
