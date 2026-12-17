@@ -112,8 +112,11 @@ def actor_prototype(embeddings: List[List[float]]) -> Optional[np.ndarray]:
 
 # --------------------------------------------------------------------------- video analysis
 class StageTracker:
-    def __init__(self, on_update: Callable[[Dict[str, Any], str, float], None]):
-        self.stages = {k: {"label": lbl, "state": "pending", "message": None} for k, lbl in STAGES}
+    def __init__(self, on_update: Callable[[Dict[str, Any], str, float], None],
+                 prior_stages: Optional[Dict[str, Any]] = None):
+        # prior_stages: stages that ran before analysis (e.g. fetching the video from a link), kept in front.
+        self.stages = dict(prior_stages or {})
+        self.stages.update({k: {"label": lbl, "state": "pending", "message": None} for k, lbl in STAGES})
         self.on_update = on_update
 
     def set(self, key: str, state: str, message: Optional[str] = None, progress: float = 0.0):
@@ -213,7 +216,8 @@ def _merge_reid_tracks(
 
 
 def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
-                  on_update: Callable[[Dict[str, Any], str, float], None]) -> Dict[str, Any]:
+                  on_update: Callable[[Dict[str, Any], str, float], None],
+                  prior_stages: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """
     actors: [{id, name, embeddings: [[512 floats], ...]}] -- consenting actors with enrolled references.
     Returns the result dict stored on the job. Raises only for unexpected errors.
@@ -226,7 +230,7 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
     from pipeline.preprocessing.face_alignment import align_face_5point, align_face_gend
     from pipeline.tracking.face_tracking import IoUFaceTracker
 
-    st = StageTracker(on_update)
+    st = StageTracker(on_update, prior_stages)
     limitations: List[str] = []
     timings: Dict[str, float] = {}
     t0 = time.time()

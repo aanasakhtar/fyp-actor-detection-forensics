@@ -179,6 +179,7 @@
       const j = createUnavailableJob(v.id, ids); save();
       return { job_id: j.id, video_id: v.id, status: j.status, status_url: `/api/jobs/${j.id}` };
     }
+    if (p === "/api/videos/link") throw new HttpError(503, "Paste-a-link needs the analysis server to download the video. Connect a server at the top of the page, or upload a file.");
     if (p === "/api/ingest") throw new HttpError(503, "POST /api/ingest needs the analysis server; it is not available on the static site.");
 
     if (p === "/api/jobs" && method === "GET") {

@@ -9,6 +9,11 @@ permitted to process into an allowed ingest folder, then POST its metadata.
         --source-url https://example.com/watch?v=abc --source-id example:abc \
         --title "Clip title" --publisher "Channel name" --query "actor name ai advert" \
         --actor-id 1 --wait
+
+Or let the server download the video from a link (direct file link or yt-dlp):
+
+    python prototype/scripts/submit_candidate.py \
+        --media-url "https://www.youtube.com/watch?v=abc" --query "actor name ai advert" --actor-id 1 --wait
 """
 
 import argparse
@@ -32,7 +37,10 @@ def call(base, path, data=None):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--server", default="http://127.0.0.1:8000")
-    p.add_argument("--media-path", required=True)
+    src = p.add_mutually_exclusive_group(required=True)
+    src.add_argument("--media-path", help="local file under FYP_INGEST_ROOTS")
+    src.add_argument("--media-url", help="link the server downloads (direct file or yt-dlp)")
+    p.add_argument("--fetch-mode", choices=["auto", "ytdlp", "direct"], default="auto")
     p.add_argument("--source-url")
     p.add_argument("--source-id")
     p.add_argument("--title")
@@ -43,7 +51,9 @@ def main():
     p.add_argument("--wait", action="store_true", help="Poll until the job finishes and print the outcome.")
     a = p.parse_args()
 
-    body = {"media_path": os.path.abspath(a.media_path), "source_url": a.source_url, "source_id": a.source_id,
+    media = ({"media_path": os.path.abspath(a.media_path)} if a.media_path
+             else {"media_url": a.media_url, "fetch_mode": a.fetch_mode})
+    body = {**media, "source_url": a.source_url, "source_id": a.source_id,
             "title": a.title, "publisher": a.publisher, "discovery_query": a.discovery_query,
             "adapter_name": a.adapter_name, "actor_ids": a.actor_id,
             "discovered_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}

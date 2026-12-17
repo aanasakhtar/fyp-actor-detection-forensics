@@ -189,10 +189,26 @@ async function viewMonitor() {
             <option value="">All consenting actors with reference photos</option>
           </select>
           <div id="actor-hint" class="small muted" style="margin-top:6px"></div>
-          <label for="file">Video file</label>
-          <input id="file" name="file" type="file" accept="video/*" required>
-          <label for="source_url">Source link</label>
-          <input id="source_url" name="source_url" type="url" placeholder="https://…">
+          <label>Video</label>
+          <div class="tabs" id="intake-tabs" style="margin-bottom:8px">
+            <button type="button" data-intake="link" class="active">Paste a link</button>
+            <button type="button" data-intake="file">Upload a file</button>
+          </div>
+          <div data-intake-panel="link">
+            <input id="link_url" name="link_url" type="url" placeholder="https://www.youtube.com/watch?v=…  or  https://…/clip.mp4">
+            <label for="fetch_mode">Download method</label>
+            <select id="fetch_mode" name="fetch_mode">
+              <option value="auto">Automatic: direct for video file links, yt-dlp for video pages</option>
+              <option value="ytdlp">yt-dlp (YouTube, Vimeo, Instagram, TikTok, X and other platforms)</option>
+              <option value="direct">Direct file link (.mp4, .webm, .mov …)</option>
+            </select>
+            <div id="fetch-hint" class="small muted" style="margin-top:6px">The analysis server downloads the video, then runs the same pipeline as an upload. Title, publisher and source ID are filled from the platform when you leave them empty.</div>
+          </div>
+          <div data-intake-panel="file" hidden>
+            <input id="file" name="file" type="file" accept="video/*">
+            <label for="source_url">Source link</label>
+            <input id="source_url" name="source_url" type="url" placeholder="https://…">
+          </div>
           <div class="row">
             <div><label for="title">Title</label><input id="title" name="title" type="text"></div>
             <div><label for="publisher">Publisher / channel</label><input id="publisher" name="publisher" type="text"></div>
@@ -201,7 +217,7 @@ async function viewMonitor() {
             <div><label for="source_id">Source ID</label><input id="source_id" name="source_id" type="text" placeholder="e.g. youtube:abc123"></div>
             <div><label for="discovery_query">How it was found</label><input id="discovery_query" name="discovery_query" type="text" placeholder="search query or tip"></div>
           </div>
-          <label class="check"><input type="checkbox" name="permitted" required> I am permitted to submit this video for likeness analysis.</label>
+          <label class="check"><input type="checkbox" name="permitted" required> I am permitted to download (for links) and submit this video for likeness analysis.</label>
           <div class="row tight" style="margin-top:14px"><button class="primary" type="submit">Submit for analysis</button><span id="submit-msg" class="small muted"></span></div>
         </form>
         <p class="small muted" style="margin-top:14px">A future scraper submits videos through the same queue using <code>POST /api/ingest</code>
@@ -224,19 +240,51 @@ async function viewMonitor() {
   };
   sel.onchange = hint; hint();
 
+  let intake = sessionStorage.getItem("fyp-intake") || "link";
+  const setIntake = (mode) => {
+    intake = mode; sessionStorage.setItem("fyp-intake", mode);
+    document.querySelectorAll("#intake-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.intake === mode));
+    document.querySelectorAll("[data-intake-panel]").forEach((p) => { p.hidden = p.dataset.intakePanel !== mode; });
+    document.getElementById("link_url").required = mode === "link";
+    document.getElementById("file").required = mode === "file";
+  };
+  document.getElementById("intake-tabs").onclick = (e) => { const b = e.target.closest("button[data-intake]"); if (b) setIntake(b.dataset.intake); };
+  setIntake(intake);
+  if (API_MODE === "static-demo") document.getElementById("fetch-hint").textContent = "Links need the analysis server: connect one at the top of the page.";
+  else api("/api/system/models").then((m) => {
+    const lf = m.link_fetch, el = document.getElementById("fetch-hint");
+    if (!lf || !el) return;
+    if (!lf.ytdlp.available) el.innerHTML = `<strong>yt-dlp is not installed on the analysis server</strong>, so only direct file links work. Install it with <code>pip install -U yt-dlp</code>.`;
+    else if (lf.js_runtime && !lf.js_runtime.available) el.innerHTML += ` <br><strong>YouTube links may fail:</strong> ${esc(lf.js_runtime.note)}`;
+    if (lf.ytdlp.available && !lf.ffmpeg.available) el.innerHTML += ` <br>ffmpeg was not found on the server, so platform videos are fetched as a single-file format (often 360p on YouTube).`;
+  }).catch(() => {});
+
   document.getElementById("submit-form").onsubmit = async (e) => {
     e.preventDefault();
-    const f = e.target, fd = new FormData();
-    fd.append("file", f.file.files[0]);
-    fd.append("actor_ids", f.actor.value);
-    for (const k of ["source_url", "title", "publisher", "source_id", "discovery_query"]) fd.append(k, f[k].value);
-    fd.append("permitted", f.permitted.checked ? "true" : "false");
+    const f = e.target;
     const msg = document.getElementById("submit-msg");
-    msg.textContent = "Uploading…"; f.querySelector("button").disabled = true;
+    f.querySelector("button[type=submit]").disabled = true;
     try {
-      const r = await api("/api/videos", { method: "POST", body: fd });
+      let r;
+      if (intake === "link") {
+        msg.textContent = "Queuing download…";
+        r = await postJSON("/api/videos/link", {
+          url: f.link_url.value.trim(), mode: f.fetch_mode.value,
+          actor_ids: f.actor.value ? [Number(f.actor.value)] : [],
+          title: f.title.value, publisher: f.publisher.value, source_id: f.source_id.value,
+          discovery_query: f.discovery_query.value, permitted: f.permitted.checked,
+        });
+      } else {
+        const fd = new FormData();
+        fd.append("file", f.file.files[0]);
+        fd.append("actor_ids", f.actor.value);
+        for (const k of ["source_url", "title", "publisher", "source_id", "discovery_query"]) fd.append(k, f[k].value);
+        fd.append("permitted", f.permitted.checked ? "true" : "false");
+        msg.textContent = "Uploading…";
+        r = await api("/api/videos", { method: "POST", body: fd });
+      }
       location.hash = `#/jobs/${r.job_id}`;
-    } catch (err) { msg.textContent = err.message; f.querySelector("button").disabled = false; }
+    } catch (err) { msg.textContent = err.message; f.querySelector("button[type=submit]").disabled = false; }
   };
 
   const refresh = async () => {
@@ -247,6 +295,30 @@ async function viewMonitor() {
     if (js.some((j) => j.status === "queued" || j.status === "running")) poll(refresh, 2000);
   };
   if (jobs.some((j) => j.status === "queued" || j.status === "running")) poll(refresh, 2000);
+}
+
+function intakeLabel(v, long = false) {
+  if (!v) return "";
+  const f = v.extra?.fetch;
+  const how = f ? (f.method === "ytdlp" ? `yt-dlp${f.platform ? `, ${f.platform}` : ""}` : f.method === "direct" ? "direct link" : `link, ${f.mode}`) : "";
+  if (v.origin === "link") return long ? `pasted link (${how})` : `from link · ${how}`;
+  if (v.origin === "adapter") return `${long ? "adapter: " : "via "}${v.adapter_name || "adapter"}${f ? ` (${how})` : ""}`;
+  return long ? "manual upload" : "uploaded";
+}
+
+function fetchRows(v) {
+  const f = v.extra?.fetch;
+  if (!f) return "";
+  const rows = [["Fetch", f.state === "done" ? `fetched ${f.fetched_at ? fmtDate(f.fetched_at) : ""}` : f.state === "failed" ? `failed: ${f.error || ""}` : "waiting to download"]];
+  if (f.platform) rows.push(["Platform", f.platform]);
+  if (f.upload_date) rows.push(["Published", `${f.upload_date.slice(0, 4)}-${f.upload_date.slice(4, 6)}-${f.upload_date.slice(6, 8)}`]);
+  if (f.duration_sec) rows.push(["Length", `${fmt(f.duration_sec, 0)} s`]);
+  if (f.view_count != null) rows.push(["Views at fetch", Number(f.view_count).toLocaleString()]);
+  if (f.resolution) rows.push(["Downloaded as", `${f.resolution}${f.bytes ? `, ${(f.bytes / 1e6).toFixed(1)} MB` : ""}`]);
+  if (f.ytdlp_version) rows.push(["Downloader", `yt-dlp ${f.ytdlp_version}${f.ffmpeg ? " + ffmpeg" : ""}`]);
+  let html = rows.map(([k, x]) => `<dt>${esc(k)}</dt><dd>${esc(x)}</dd>`).join("");
+  if (f.publisher_url) html += `<dt>Publisher page</dt><dd><a href="${esc(f.publisher_url)}" target="_blank" rel="noopener noreferrer">${esc(f.publisher_url)}</a></dd>`;
+  return html;
 }
 
 function outcomeBadges(o) {
@@ -260,7 +332,7 @@ function jobsTable(jobs) {
   return `<table><thead><tr><th>#</th><th>Video</th><th>Status</th><th>Findings</th><th>Review</th></tr></thead><tbody>
     ${jobs.map((j) => `<tr class="clickable" onclick="location.hash='#/jobs/${j.id}'">
       <td>${j.id}</td>
-      <td><div>${esc(j.video?.title || j.video?.original_name)}</div><div class="small muted">${esc(j.video?.origin === "adapter" ? `via ${j.video.adapter_name || "adapter"}` : "uploaded")} · ${esc(j.actors.map((a) => a.name.replace(/^Sample Actor:\s*/, "")).join(", ") || "no actors")}</div></td>
+      <td><div>${esc(j.video?.title || j.video?.original_name || j.video?.source_url)}</div><div class="small muted">${esc(intakeLabel(j.video))} · ${esc(j.actors.map((a) => a.name.replace(/^Sample Actor:\s*/, "")).join(", ") || "no actors")}</div></td>
       <td>${badge("job", j.status)}${j.status === "running" ? `<div class="progress" style="margin-top:6px"><span style="width:${Math.round(j.progress * 100)}%"></span></div><div class="small muted">${esc(j.stages?.[j.stage]?.label || "")}</div>` : ""}</td>
       <td>${outcomeBadges(j.outcome)}</td>
       <td>${badge("review", j.review_status)}</td></tr>`).join("")}
@@ -297,7 +369,7 @@ function renderJob(j) {
   $app.innerHTML = `
     <div class="page-head"><div>
       <div class="small"><a href="#/monitor">← Monitoring</a></div>
-      <h1>Case ${j.id}: ${esc(v.title || v.original_name)}</h1>
+      <h1>Case ${j.id}: ${esc(v.title || v.original_name || v.source_url)}</h1>
       <div class="row tight">${badge("job", j.status)} ${outcomeBadges(r.outcome)} ${badge("review", j.review_status)}</div>
     </div>
     ${!running ? `<button onclick="retryJob(${j.id})">Run again</button>` : ""}</div>
@@ -339,12 +411,13 @@ function renderJob(j) {
             <dt>Source ID</dt><dd>${esc(v.source_id || "–")}</dd>
             <dt>Publisher</dt><dd>${esc(v.publisher || "–")}</dd>
             <dt>Found by</dt><dd>${esc(v.discovery_query || "–")}</dd>
-            <dt>Intake</dt><dd>${esc(v.origin === "adapter" ? `adapter: ${v.adapter_name || "unnamed"}` : "manual upload")}</dd>
+            <dt>Intake</dt><dd>${esc(intakeLabel(v, true))}</dd>
+            ${fetchRows(v)}
             <dt>File</dt><dd>${esc(v.original_name || "–")}</dd>
             ${r.video ? `<dt>Video</dt><dd>${r.video.width}×${r.video.height}, ${fmt(r.video.duration_sec, 1)} s, ${fmt(r.video.fps, 1)} fps</dd>
             <dt>Sampling</dt><dd>${r.video.sampled_frames} frames (${esc(r.video.sampling)})</dd>` : ""}
             ${v.discovered_at ? `<dt>Discovered</dt><dd>${esc(v.discovered_at)}</dd>` : ""}
-            ${Object.entries(v.extra || {}).filter(([k, x]) => x !== null && x !== "" && k !== "collector_row_id").map(([k, x]) =>
+            ${Object.entries(v.extra || {}).filter(([k, x]) => x !== null && x !== "" && k !== "collector_row_id" && typeof x !== "object").map(([k, x]) =>
               `<dt>${esc(k.replace(/_/g, " "))}</dt><dd>${/^https?:/.test(String(x)) ? `<a href="${esc(x)}" target="_blank" rel="noopener noreferrer">${esc(x)}</a>` : esc(x)}</dd>`).join("")}
             <dt>Submitted</dt><dd>${fmtDate(v.created_at)}</dd>
           </dl></div>
@@ -716,6 +789,14 @@ async function viewSystem() {
       <div>
         <div class="panel"><h2>Thresholds in use</h2><dl class="kv small">${Object.entries(m.threshold_sources).map(([k, s]) => `<dt>${esc(k)}</dt><dd>${esc(m.thresholds[k])}<div class="muted">${esc(s)}</div></dd>`).join("")}</dl>
           <p class="small muted">Read from the repository's configs. They are configured operating points, not calibrated accuracy figures.</p></div>
+        ${m.link_fetch ? `<div class="panel"><h2>Paste-a-link downloads</h2>
+          <dl class="kv small">
+            <dt>yt-dlp</dt><dd>${m.link_fetch.ytdlp.available ? `<span class="badge ok">installed</span> ${esc(m.link_fetch.ytdlp.version)}` : `<span class="badge">not installed</span> <span class="muted">${esc(m.link_fetch.ytdlp.reason || "")}</span>`}</dd>
+            <dt>ffmpeg</dt><dd>${m.link_fetch.ffmpeg.available ? `<span class="badge ok">found</span> <code>${esc(m.link_fetch.ffmpeg.path)}</code>` : `<span class="badge warn">not found</span> <span class="muted">${esc(m.link_fetch.ffmpeg.note || "")}</span>`}</dd>
+            ${m.link_fetch.js_runtime ? `<dt>JS runtime</dt><dd>${m.link_fetch.js_runtime.available ? `<span class="badge ok">${esc(m.link_fetch.js_runtime.runtimes.join(", "))}</span>` : `<span class="badge warn">missing</span>`} <span class="muted">${esc(m.link_fetch.js_runtime.note || "Needed by yt-dlp for YouTube.")}</span></dd>` : ""}
+            <dt>Limits</dt><dd>${esc(m.link_fetch.max_mb)} MB, ${esc(m.link_fetch.max_duration_sec)} s (<code>FYP_MAX_UPLOAD_MB</code>, <code>FYP_LINK_MAX_DURATION_SEC</code>)</dd>
+          </dl>
+          <p class="small muted">Direct file links are downloaded as is; links to video pages go through yt-dlp. Only fetch videos you are permitted to process.</p></div>` : ""}
         <div class="panel"><h2>Scraper intake</h2>
           <p class="small">A discovery adapter downloads a permitted video into an allowed folder and submits it to the same queue:</p>
           <pre class="mono small" style="background:#f5f6f8;padding:10px;border-radius:8px;white-space:pre-wrap">POST /api/ingest
@@ -729,6 +810,7 @@ async function viewSystem() {
   "adapter_name": "my-scraper",
   "actor_ids": []
 }</pre>
+          <p class="small">Or hand over a link and let the server download it: replace <code>media_path</code> with <code>"media_url": "https://…"</code> and optionally <code>"fetch_mode": "auto" | "ytdlp" | "direct"</code>.</p>
           <p class="small muted">Allowed folders: ${m.ingest_roots.map((r) => `<code>${esc(r)}</code>`).join(", ")} (set <code>FYP_INGEST_ROOTS</code>). Full details in <code>prototype/docs/SCRAPER_ADAPTER.md</code>.</p></div>
       </div></div>`;
   if (Object.values(m.components).some((c) => c.state === "loading")) poll(viewSystem, 2000);

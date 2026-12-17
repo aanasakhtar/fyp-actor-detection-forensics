@@ -74,16 +74,21 @@ def resolve_actor_ids(actor_ids: List[int]) -> List[int]:
     return [r["id"] for r in db.q("SELECT id FROM actors WHERE monitoring_consent = 1")]
 
 
-def create_job(video_id: int, actor_ids: List[int]) -> int:
+DOWNLOAD_STAGE = ("download", "Fetch video from link")
+
+
+def create_job(video_id: int, actor_ids: List[int], with_download: bool = False) -> int:
     from .analysis import STAGES
-    stages = {k: {"label": lbl, "state": "pending", "message": None} for k, lbl in STAGES}
+    stages = {k: {"label": lbl, "state": "pending", "message": None}
+              for k, lbl in ([DOWNLOAD_STAGE] if with_download else []) + STAGES}
     return db.insert("jobs", {"video_id": video_id, "actor_ids": json.dumps(actor_ids), "status": "queued",
                               "stage": None, "progress": 0.0, "stages": json.dumps(stages),
                               "created_at": time.time()})
 
 
-def register_video(stored_path: Path, origin: str, meta: Dict[str, Any]) -> int:
-    return db.insert("videos", {"stored_path": str(stored_path), "origin": origin,
+def register_video(stored_path: Optional[Path], origin: str, meta: Dict[str, Any]) -> int:
+    """`stored_path` is None for a link whose video has not been downloaded yet."""
+    return db.insert("videos", {"stored_path": str(stored_path) if stored_path else "", "origin": origin,
                                 "original_name": meta.get("original_name"),
                                 "source_id": meta.get("source_id"), "source_url": meta.get("source_url"),
                                 "title": meta.get("title"), "publisher": meta.get("publisher"),
@@ -91,6 +96,36 @@ def register_video(stored_path: Path, origin: str, meta: Dict[str, Any]) -> int:
                                 "discovered_at": meta.get("discovered_at"),
                                 "adapter_name": meta.get("adapter_name"),
                                 "extra": json.dumps(meta.get("extra") or {}), "created_at": time.time()})
+
+
+def submit_link(url: str, mode: str = "auto", actor_ids: Optional[List[int]] = None,
+                meta: Optional[Dict[str, Any]] = None, origin: str = "link") -> Dict[str, Any]:
+    """Queue a video that the server downloads from `url` (direct file link or yt-dlp) before analysing it.
+
+    The download runs in the analysis worker as the job's first stage ("Fetch video from link"), so the
+    request returns at once and the case page shows download progress. Fields left empty in `meta`
+    (title, publisher, source_id) are filled from the platform's metadata when yt-dlp provides it.
+    """
+    from .fetch import MODES, FetchError, check_url
+    settings.ensure_dirs()
+    try:
+        url = check_url(url)
+    except FetchError as e:
+        raise IngestError(str(e))
+    if mode not in MODES:
+        raise IngestError(f"Unknown download method '{mode}'. Use one of {', '.join(MODES)}.")
+    ids = resolve_actor_ids(list(actor_ids or []))
+    meta = dict(meta or {})
+    meta.setdefault("source_url", url)
+    meta["source_url"] = meta["source_url"] or url
+    extra = dict(meta.get("extra") or {})
+    extra["fetch"] = {"url": url, "mode": mode, "state": "pending"}
+    meta["extra"] = extra
+    video_id = register_video(None, origin, meta)
+    job_id = create_job(video_id, ids, with_download=True)
+    from .worker import worker
+    worker.wake()
+    return {"job_id": job_id, "video_id": video_id, "status": "queued", "status_url": f"/api/jobs/{job_id}"}
 
 
 def submit_candidate(c: CandidateVideo) -> Dict[str, Any]:
