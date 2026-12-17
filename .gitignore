@@ -122,3 +122,8 @@ results/*
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Claude Code local overrides
+CLAUDE.local.md
+.claude/settings.local.json
+
