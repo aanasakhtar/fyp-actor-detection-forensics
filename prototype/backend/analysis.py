@@ -31,7 +31,8 @@ STAGES = [
     ("read", "Read video and sample frames"),
     ("detect", "Detect and track faces (SCRFD)"),
     ("identity", "Match faces to actor references (ArcFace)"),
-    ("alteration", "Assess possible AI alteration (GenD)"),
+    ("alteration", "Stage-1 Forensics (GenD + P3_Temporal_PE)"),
+    ("stage2", "Stage-2 VLM verification (Skyra-RL)"),
     ("evidence", "Save evidence frames"),
 ]
 
@@ -49,11 +50,16 @@ def identity_label(sim: Optional[float]) -> str:
     return "no_match"
 
 
-def alteration_label(score: Optional[float]) -> str:
+def alteration_label(
+    score: Optional[float],
+    threshold: Optional[float] = None,
+    margin: Optional[float] = None,
+) -> str:
     if score is None:
         return "not_assessed"
-    thr, margin = T["alteration_decision"], T["alteration_uncertainty_margin"]
-    if abs(score - thr) <= margin:
+    thr = float(T["alteration_decision"] if threshold is None else threshold)
+    m = float(T["alteration_uncertainty_margin"] if margin is None else margin)
+    if abs(score - thr) <= m:
         return "uncertain"
     return "possible_alteration" if score > thr else "no_alteration_indicated"
 
@@ -117,6 +123,95 @@ class StageTracker:
         self.on_update(self.stages, key, progress)
 
 
+def _detect_with_padding(scrfd: Any, img_bgr: np.ndarray, f_idx: int, ts_sec: float) -> List[Any]:
+    """Run SCRFD detection with 25% border padding retry on small/tight frames."""
+    dets = scrfd.detect_frame(img_bgr, f_idx, ts_sec)
+    if dets:
+        return dets
+    h, w = img_bgr.shape[:2]
+    if min(h, w) > 640:
+        return []
+    import cv2
+    from pipeline.detection.detection_utils import FaceDetection
+
+    pad_x, pad_y = int(w * 0.25), int(h * 0.25)
+    padded = cv2.copyMakeBorder(img_bgr, pad_y, pad_y, pad_x, pad_x, borderType=cv2.BORDER_REPLICATE)
+    dets_pad = scrfd.detect_frame(padded, f_idx, ts_sec)
+    mapped: List[FaceDetection] = []
+    for det in dets_pad:
+        bbox = det.bbox.copy()
+        bbox[0] = max(0.0, float(bbox[0]) - pad_x)
+        bbox[1] = max(0.0, float(bbox[1]) - pad_y)
+        bbox[2] = min(float(w), float(bbox[2]) - pad_x)
+        bbox[3] = min(float(h), float(bbox[3]) - pad_y)
+        if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+            continue
+        kps = det.landmarks_5.copy() if det.landmarks_5 is not None else None
+        if kps is not None:
+            kps[:, 0] -= pad_x
+            kps[:, 1] -= pad_y
+        mapped.append(FaceDetection(f_idx, ts_sec, bbox, det.confidence, kps, track_id=det.track_id))
+    return mapped
+
+
+def _merge_reid_tracks(
+    tracks: Dict[int, Dict[str, Any]],
+    merge_threshold: float = 0.55,
+) -> int:
+    """
+    Merge temporally non-overlapping tracks broken by shot cuts or fast motion when
+    their mean L2-normalized ArcFace embeddings exceed `merge_threshold`.
+    Returns the number of track merges performed.
+    """
+    if len(tracks) <= 1:
+        return 0
+
+    def _mean_emb(ds: List[Dict[str, Any]]) -> Optional[np.ndarray]:
+        embs = [d["embedding"] for d in ds if d.get("embedding") is not None]
+        if not embs:
+            return None
+        m = np.mean(np.stack(embs), axis=0)
+        nrm = float(np.linalg.norm(m))
+        return (m / nrm) if nrm > 1e-8 else None
+
+    merges = 0
+    while True:
+        best_pair = None
+        best_sim = float(merge_threshold) - 1e-9
+        tids = sorted(tracks.keys())
+        means = {tid: _mean_emb(tracks[tid]["detections"]) for tid in tids}
+        frame_sets = {tid: {d["frame_index"] for d in tracks[tid]["detections"]} for tid in tids}
+
+        for i, ta in enumerate(tids):
+            ma = means.get(ta)
+            if ma is None:
+                continue
+            for tb in tids[i + 1:]:
+                mb = means.get(tb)
+                if mb is None:
+                    continue
+                if not frame_sets[ta].isdisjoint(frame_sets[tb]):
+                    continue
+                sim = float(np.dot(ma, mb))
+                if sim > best_sim:
+                    best_sim = sim
+                    best_pair = (ta, tb)
+
+        if best_pair is None:
+            break
+        ta, tb = best_pair
+        merged_ds = sorted(
+            tracks[ta]["detections"] + tracks[tb]["detections"],
+            key=lambda d: (d["frame_index"], -d["det_conf"]),
+        )
+        for d in merged_ds:
+            d["track_id"] = ta
+        tracks[ta]["detections"] = merged_ds
+        del tracks[tb]
+        merges += 1
+    return merges
+
+
 def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
                   on_update: Callable[[Dict[str, Any], str, float], None]) -> Dict[str, Any]:
     """
@@ -125,7 +220,8 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
     """
     import cv2
     from pipeline.data.video_reader import VideoReader
-    from pipeline.evaluation.detection_metrics import (compute_inter_pupillary_distance,
+    from pipeline.evaluation.detection_metrics import (compute_frame_quality_weight,
+                                                        compute_inter_pupillary_distance,
                                                         compute_landmark_geometric_validity)
     from pipeline.preprocessing.face_alignment import align_face_5point, align_face_gend
     from pipeline.tracking.face_tracking import IoUFaceTracker
@@ -156,11 +252,12 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
     scrfd = registry.ensure("scrfd")
     if scrfd.state != "available":
         st.set("detect", "unavailable", scrfd.reason)
-        for k in ("identity", "alteration", "evidence"):
+        for k in ("identity", "alteration", "stage2", "evidence"):
             st.set(k, "skipped", "Needs face detection, which is unavailable.")
         return {"video": video_info, "faces_detected": None, "tracks": [], "frames": [],
                 "limitations": [f"Face detection unavailable: {scrfd.reason}"],
                 "model_status": registry.snapshot(), "thresholds": T, "timings": timings,
+                "stage2_video_result": None,
                 "outcome": {"identity": "not_assessed", "alteration": "not_assessed"}}
 
     tracker = IoUFaceTracker(iou_threshold=T["tracking_iou"], max_lost_frames=T["tracking_max_lost_frames"])
@@ -168,7 +265,7 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
     frame_summ = []
     frame_images: Dict[int, np.ndarray] = {}
     for i, f in enumerate(frames):
-        dets = registry.scrfd.detect_frame(f.image_bgr, f.frame_index, f.timestamp_sec)
+        dets = _detect_with_padding(registry.scrfd, f.image_bgr, f.frame_index, f.timestamp_sec)
         tracker.update(dets, i)
         frame_summ.append({"frame_index": f.frame_index, "timestamp_sec": round(f.timestamp_sec, 2),
                            "faces": len(dets)})
@@ -215,10 +312,11 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
             if j % 5 == 0:
                 st.set("identity", "running", progress=0.42 + 0.18 * (j + 1) / max(1, len(detections)))
 
-    # Build tracks
+    # Build tracks and merge temporally disjoint tracks of the same person across cuts
     tracks: Dict[int, Dict[str, Any]] = {}
     for d in detections:
         tracks.setdefault(d["track_id"], {"track_id": d["track_id"], "detections": []})["detections"].append(d)
+    reid_merges = _merge_reid_tracks(tracks, merge_threshold=float(T["reid_track_merge_threshold"])) if arc.state == "available" else 0
 
     track_list = []
     for tid, tr in sorted(tracks.items()):
@@ -260,11 +358,12 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
     if identity_ok:
         n_match = sum(1 for t in track_list if t["identity"]["status"] == "possible_match")
         n_unc = sum(1 for t in track_list if t["identity"]["status"] == "uncertain")
+        merge_note = f" (merged {reid_merges} split track(s) across cuts)" if reid_merges else ""
         st.set("identity", "done", f"{n_match} possible match(es), {n_unc} uncertain, "
-                                   f"{len(track_list) - n_match - n_unc} unmatched face track(s).", 0.6)
+                                   f"{len(track_list) - n_match - n_unc} unmatched face track(s){merge_note}.", 0.6)
     timings["identity"] = time.time() - t2
 
-    # ---------------------------------------------------------------- 4. alteration
+    # ---------------------------------------------------------------- 4. alteration (Stage 1)
     t3 = time.time()
     candidates = [t for t in track_list if t["identity"]["status"] in ("possible_match", "uncertain")]
     if not identity_ok:
@@ -274,44 +373,192 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
         for t in track_list:
             t["alteration"]["reason"] = "Not assessed: face does not match a selected actor."
     else:
-        st.set("alteration", "running", "Loading GenD (first run downloads ~3 GB of weights)...", 0.62)
+        st.set("alteration", "running", f"Loading Stage-1 forensics ({settings.GEND_BACKBONE})...", 0.62)
         g = registry.ensure("gend")
         if g.state != "available":
-            st.set("alteration", "unavailable", g.reason)
-            limitations.append(f"AI alteration analysis unavailable: {g.reason}")
+            st.set("alteration", g.state, g.reason)
+            limitations.append(f"Stage-1 AI alteration analysis {g.state}: {g.reason}")
             for t in candidates:
-                t["alteration"]["reason"] = "GenD unavailable in this environment."
+                t["alteration"]["reason"] = g.reason or "GenD unavailable in this environment."
         else:
+            th = registry.ensure("temporal_head")
+            use_temporal = (th.state == "available")
+            if not use_temporal and th.state in ("unavailable", "disabled") and th.reason:
+                limitations.append(f"Temporal head ({th.state}): {th.reason} Falling back to frame-averaged GenD.")
             scale = float(settings.GEND_CFG["preprocessing"]["bbox_expansion_factor"])
             size = tuple(settings.GEND_CFG["preprocessing"]["crop_size"])
             for ci, t in enumerate(candidates):
-                ds = tracks[t["track_id"]]["detections"]
+                ds = sorted(tracks[t["track_id"]]["detections"], key=lambda d: d["frame_index"])
                 crops, used = [], []
+                norm_bboxes, timestamps, q_weights = [], [], []
                 for d in ds:
-                    c = align_face_gend(frame_images[d["frame_index"]], d["landmarks"], target_size=size, scale=scale)
-                    if c is not None:
-                        crops.append(c)
-                        used.append(d)
-                scores = registry.gend_scores(crops) if crops else []
-                for d, s, c in zip(used, scores, crops):
-                    d["manipulation_score"] = round(s, 4)
-                    d["gend_crop"] = c
-                agg = aggregate(scores)
-                t["alteration"] = {"status": alteration_label(agg), "score": round(agg, 4) if agg is not None else None,
-                                   "frame_scores": [{"timestamp_sec": d["timestamp_sec"], "score": d["manipulation_score"]}
-                                                    for d in used],
-                                   "aggregation": T["alteration_aggregation"], "reason": None}
+                    frame = frame_images[d["frame_index"]]
+                    c = align_face_gend(frame, d["landmarks"], target_size=size, scale=scale)
+                    if c is None:
+                        continue
+                    crops.append(c)
+                    used.append(d)
+                    fh, fw = frame.shape[:2]
+                    x1, y1, x2, y2 = [float(v) for v in d["bbox"][:4]]
+                    norm_bboxes.append([
+                        0.5 * (x1 + x2) / max(1.0, float(fw)),
+                        0.5 * (y1 + y2) / max(1.0, float(fh)),
+                        max(0.0, x2 - x1) / max(1.0, float(fw)),
+                        max(0.0, y2 - y1) / max(1.0, float(fh)),
+                    ])
+                    timestamps.append(float(d["timestamp_sec"]))
+                    q_weights.append(float(compute_frame_quality_weight(frame, np.asarray(d["bbox"], dtype=np.float32), float(d["det_conf"]), d["landmarks"])))
+
+                if use_temporal and crops:
+                    pe_embs, scores = registry.gend_embeddings_and_scores(crops)
+                    p_s1, t_s1 = registry.score_temporal_sequence(
+                        pe_embs=pe_embs,
+                        pe_probs=scores,
+                        bboxes=np.asarray(norm_bboxes, dtype=np.float32),
+                        timestamps=np.asarray(timestamps, dtype=np.float32),
+                        quality_weights=np.asarray(q_weights, dtype=np.float32),
+                    )
+                    for d, s, c in zip(used, scores, crops):
+                        d["manipulation_score"] = round(s, 4)
+                        d["gend_crop"] = c
+                    raw_agg = aggregate(scores)
+                    escalate = bool(p_s1 < t_s1)
+                    if not escalate:
+                        s1_status = "possible_alteration"
+                    elif p_s1 >= max(0.0, t_s1 - 0.15):
+                        s1_status = "uncertain"
+                    else:
+                        s1_status = "no_alteration_indicated"
+                    t["alteration"] = {
+                        "status": s1_status,
+                        "score": round(p_s1, 4),
+                        "raw_gend_score": round(raw_agg, 4) if raw_agg is not None else None,
+                        "threshold": round(t_s1, 4),
+                        "method": "P3_Temporal_PE",
+                        "aggregation": "P3_Temporal_PE BiGRU",
+                        "escalated_to_stage2": escalate,
+                        "decided_by": "Stage1_P3_Temporal_PE" if not escalate else "Pending_Stage2_Skyra",
+                        "frame_scores": [{"timestamp_sec": d["timestamp_sec"], "score": d["manipulation_score"]} for d in used],
+                        "reason": None,
+                    }
+                else:
+                    scores = registry.gend_scores(crops) if crops else []
+                    for d, s, c in zip(used, scores, crops):
+                        d["manipulation_score"] = round(s, 4)
+                        d["gend_crop"] = c
+                    agg = aggregate(scores)
+                    t["alteration"] = {
+                        "status": alteration_label(agg),
+                        "score": round(agg, 4) if agg is not None else None,
+                        "threshold": round(float(T["alteration_decision"]), 4),
+                        "method": f"GenD ({settings.GEND_BACKBONE})",
+                        "aggregation": T["alteration_aggregation"],
+                        "escalated_to_stage2": False,
+                        "decided_by": f"Stage1_GenD ({settings.GEND_BACKBONE})",
+                        "frame_scores": [{"timestamp_sec": d["timestamp_sec"], "score": d["manipulation_score"]} for d in used],
+                        "reason": None,
+                    }
                 st.set("alteration", "running", f"Scored track {ci + 1} of {len(candidates)}.",
-                       0.62 + 0.28 * (ci + 1) / len(candidates))
+                       0.62 + 0.20 * (ci + 1) / len(candidates))
             for t in track_list:
                 if t not in candidates:
                     t["alteration"]["reason"] = "Not assessed: face does not match a selected actor."
             n_alt = sum(1 for t in candidates if t["alteration"]["status"] == "possible_alteration")
-            st.set("alteration", "done", f"{n_alt} of {len(candidates)} matched track(s) show possible AI alteration.", 0.9)
+            mode_lbl = "P3_Temporal_PE" if use_temporal else f"GenD ({settings.GEND_BACKBONE})"
+            st.set("alteration", "done", f"{mode_lbl}: {n_alt} of {len(candidates)} matched track(s) flagged above cutoff.", 0.82)
     for t in track_list:
         if t not in candidates and identity_ok and not t["alteration"]["reason"]:
             t["alteration"]["reason"] = "Not assessed: face does not match a selected actor."
     timings["alteration"] = time.time() - t3
+
+    # ---------------------------------------------------------------- 5. stage2 (Selective Skyra-RL Cascade)
+    t_s2 = time.time()
+    escalated_tracks = [t for t in candidates if t["alteration"].get("escalated_to_stage2")]
+    no_face_escalation = (len(track_list) == 0)
+    stage2_video_result: Optional[Dict[str, Any]] = None
+
+    if not escalated_tracks and not no_face_escalation:
+        has_s1_exit = any(t["alteration"].get("decided_by") == "Stage1_P3_Temporal_PE" for t in candidates)
+        msg_s2 = ("Stage-1 P3_Temporal_PE exited with high confidence (Stage-2 GPU compute saved)."
+                  if has_s1_exit else "No track required Stage-2 escalation.")
+        st.set("stage2", "skipped", msg_s2, 0.90)
+    else:
+        st.set("stage2", "running", "Checking Stage-2 Skyra-RL VLM availability...", 0.84)
+        sky = registry.ensure("skyra")
+        if sky.state != "available":
+            st.set("stage2", sky.state, sky.reason, 0.90)
+            limitations.append(f"Stage-2 Skyra-RL verification {sky.state}: {sky.reason}")
+            stage2_video_result = {
+                "state": sky.state,
+                "reason": sky.reason,
+                "triggered_by": "no_face" if no_face_escalation else "stage1_uncertain",
+            }
+            for t in escalated_tracks:
+                t["alteration"]["decided_by"] = f"Stage1_Only (Stage2 {sky.state})"
+        else:
+            from pipeline.forensics.hybrid_cascade import combine_cascade_prediction
+
+            st.set("stage2", "running", "Running Skyra-RL full-scene VLM verification...", 0.86)
+            sky_out = registry.skyra_analyze_video(video_path)
+            t_sky = float(T["stage2_skyra_threshold"])
+            if no_face_escalation:
+                comb = combine_cascade_prediction(
+                    p_stage1=0.0,
+                    t_stage1=float(T["stage1_temporal_threshold"]),
+                    has_face=False,
+                    escalated=True,
+                    p_skyra=sky_out["score"],
+                    skyra_verdict=sky_out["verdict"],
+                    t_skyra=t_sky,
+                    skyra_artifacts=sky_out["artifacts"],
+                )
+                stage2_video_result = {
+                    **sky_out,
+                    "state": "available",
+                    "triggered_by": "no_face",
+                    "cascade_score": round(float(comb["cascade_score"]), 4),
+                    "cascade_pred": int(comb["cascade_pred"]),
+                    "decided_by": comb["decided_by"],
+                }
+            else:
+                last_comb = None
+                for t in escalated_tracks:
+                    p_s1 = float(t["alteration"]["score"]) if t["alteration"].get("score") is not None else 0.0
+                    t_s1 = float(t["alteration"].get("threshold", T["stage1_temporal_threshold"]))
+                    comb = combine_cascade_prediction(
+                        p_stage1=p_s1,
+                        t_stage1=t_s1,
+                        has_face=True,
+                        escalated=True,
+                        p_skyra=sky_out["score"],
+                        skyra_verdict=sky_out["verdict"],
+                        t_skyra=t_sky,
+                        skyra_artifacts=sky_out["artifacts"],
+                    )
+                    last_comb = comb
+                    t["alteration"].update({
+                        "stage1_score": t["alteration"].get("score"),
+                        "stage1_threshold": round(t_s1, 4),
+                        "score": round(float(comb["cascade_score"]), 4),
+                        "threshold": round(t_sky, 4),
+                        "status": "possible_alteration" if comb["cascade_pred"] == 1 else "no_alteration_indicated",
+                        "method": "P3_Temporal_PE -> Skyra-RL",
+                        "decided_by": comb["decided_by"],
+                        "skyra_score": round(float(sky_out["score"]), 4),
+                        "skyra_verdict": sky_out["verdict"],
+                        "skyra_artifacts": sky_out["artifacts"],
+                        "skyra_reasoning": sky_out["reasoning"],
+                    })
+                stage2_video_result = {
+                    **sky_out,
+                    "state": "available",
+                    "triggered_by": "stage1_uncertain",
+                    "cascade_score": round(float(last_comb["cascade_score"]), 4) if last_comb else None,
+                    "cascade_pred": int(last_comb["cascade_pred"]) if last_comb else None,
+                    "decided_by": last_comb["decided_by"] if last_comb else None,
+                }
+            st.set("stage2", "done", f"Skyra-RL verdict: {sky_out['verdict']} (p={sky_out['score']:.2f}).", 0.90)
+    timings["stage2"] = time.time() - t_s2
 
     # ---------------------------------------------------------------- 5. evidence
     t4 = time.time()
@@ -360,10 +607,11 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
     timings["evidence"] = time.time() - t4
     timings["total"] = time.time() - t0
 
-    outcome = _overall_outcome(track_list, identity_ok)
+    outcome = _overall_outcome(track_list, identity_ok, stage2_video_result=stage2_video_result)
     return {"video": video_info, "faces_detected": len(detections), "tracks": track_list, "frames": frame_summ,
             "limitations": limitations, "model_status": registry.snapshot(), "thresholds": T,
             "threshold_sources": settings.THRESHOLD_SOURCES,
+            "stage2_video_result": stage2_video_result,
             "timings": {k: round(v, 2) for k, v in timings.items()}, "outcome": outcome,
             "actors_checked": [{"actor_id": aid, "actor_name": n, "n_references": nr} for aid, n, _, nr in protos]}
 
@@ -389,10 +637,17 @@ def _pick_evidence(ds: List[Dict[str, Any]], t: Dict[str, Any]):
     return sorted(picks, key=lambda p: p[0]["frame_index"])
 
 
-def _overall_outcome(tracks: List[Dict[str, Any]], identity_ok: bool) -> Dict[str, str]:
-    """Strongest identity status across tracks, and strongest alteration status among matched tracks."""
+def _overall_outcome(
+    tracks: List[Dict[str, Any]],
+    identity_ok: bool,
+    stage2_video_result: Optional[Dict[str, Any]] = None,
+) -> Dict[str, str]:
+    """Strongest identity status across tracks, and strongest alteration status among matched tracks (or no-face Stage 2)."""
     if not tracks:
-        return {"identity": "no_faces", "alteration": "not_assessed"}
+        alt = "not_assessed"
+        if stage2_video_result and stage2_video_result.get("cascade_pred") is not None:
+            alt = "possible_alteration" if stage2_video_result["cascade_pred"] == 1 else "no_alteration_indicated"
+        return {"identity": "no_faces", "alteration": alt}
     if not identity_ok:
         return {"identity": "not_assessed", "alteration": "not_assessed"}
     id_rank = ["no_match", "uncertain", "possible_match"]

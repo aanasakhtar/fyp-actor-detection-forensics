@@ -182,7 +182,8 @@ async function viewMonitor() {
 
 function outcomeBadges(o) {
   if (!o) return "";
-  return `${badge("identity", o.identity)} ${o.identity === "possible_match" || o.identity === "uncertain" ? badge("alteration", o.alteration) : ""}`;
+  const showAlt = o.identity === "possible_match" || o.identity === "uncertain" || (o.alteration && o.alteration !== "not_assessed");
+  return `${badge("identity", o.identity)} ${showAlt ? badge("alteration", o.alteration) : ""}`;
 }
 
 function jobsTable(jobs) {
@@ -243,6 +244,12 @@ function renderJob(j) {
           ${!running && tracks.length ? `<div class="legend" style="margin:6px 0 14px">
               <span style="--c:var(--accent)">Identity similarity (ArcFace)</span><span style="--c:var(--match)">Manipulation score (GenD)</span><span style="--c:#9aa3b2">Face detection confidence (SCRFD)</span></div>` : ""}
           ${ordered.map((t) => trackCard(t, r, j)).join("")}
+          ${r.stage2_video_result && r.stage2_video_result.state === "available" ? `<div class="panel" style="margin-top:14px">
+            <h3>Stage-2 Skyra-RL full-scene VLM verification</h3>
+            <div class="small">Verdict: <strong>${esc(r.stage2_video_result.verdict)}</strong> · p(fake) = <strong>${fmt(r.stage2_video_result.score)}</strong> · Decided by: <code>${esc(r.stage2_video_result.decided_by || "Skyra-RL")}</code></div>
+            ${r.stage2_video_result.artifacts?.length ? `<div class="small" style="margin-top:6px">Artifacts: ${r.stage2_video_result.artifacts.map((a) => `<span class="badge warn">${esc(typeof a === "string" ? a : JSON.stringify(a))}</span>`).join(" ")}</div>` : ""}
+            ${r.stage2_video_result.reasoning ? `<details class="small" style="margin-top:6px"><summary>Skyra-RL reasoning</summary><p>${esc(r.stage2_video_result.reasoning)}</p></details>` : ""}
+          </div>` : ""}
         </div>
         ${!running && r.frames ? `<div class="panel"><h2>Sampled frames</h2>${framesStrip(r)}</div>` : ""}
       </div>
@@ -302,8 +309,11 @@ function trackCard(t, r, j) {
   const id = t.identity, al = t.alteration, fd = t.face_detection;
   const idSub = id.status === "not_assessed" ? "Not computed: no consenting actor with reference photos was selected, or the identity model was unavailable."
     : `vs ${esc(id.closest_actor_name || id.actor_name)} · match ≥ ${T.identity_match}, uncertain ≥ ${T.identity_uncertain_lower}`;
+  const alThr = al.threshold ?? T.alteration_decision;
+  const isCascadeHead = al.method === "P3_Temporal_PE" || (al.method && al.method.includes("Skyra"));
+  const alBand = isCascadeHead ? 0 : T.alteration_uncertainty_margin;
   const alSub = al.score === null ? esc(al.reason || "Not computed.")
-    : `${esc(al.aggregation)} of ${al.frame_scores.length} frame scores · threshold ${T.alteration_decision} ± ${T.alteration_uncertainty_margin} uncertain`;
+    : `${esc(al.aggregation)}${al.frame_scores ? ` of ${al.frame_scores.length} frames` : ""} · threshold ${alThr}${alBand ? ` ± ${alBand}` : ""}${al.decided_by ? ` · ${esc(al.decided_by)}` : ""}`;
   return `<div class="track">
     <div class="track-head">
       <div><strong>Face track ${t.track_id}</strong> <span class="muted small">${fmtTime(t.start_sec)} – ${fmtTime(t.end_sec)} · ${t.n_detections} detections</span></div>
@@ -315,9 +325,9 @@ function trackCard(t, r, j) {
           <div class="value">${fmt(id.similarity)}</div>
           ${meter(id.similarity, 0, 1, { ticks: [T.identity_uncertain_lower, T.identity_match] })}
           <div class="sub">${idSub}</div></div>
-        <div class="score"><div class="label">Manipulation score · GenD p(fake)</div>
+        <div class="score"><div class="label">Manipulation score · ${esc(al.method || "GenD")} p(fake)</div>
           <div class="value">${fmt(al.score)}</div>
-          ${meter(al.score, 0, 1, { color: "var(--match)", ticks: [T.alteration_decision], band: [T.alteration_decision - T.alteration_uncertainty_margin, T.alteration_decision + T.alteration_uncertainty_margin] })}
+          ${meter(al.score, 0, 1, { color: "var(--match)", ticks: [alThr], band: alBand ? [Math.max(0, alThr - alBand), Math.min(1, alThr + alBand)] : undefined })}
           <div class="sub">${alSub}</div></div>
         <div class="score"><div class="label">Face detection confidence · SCRFD</div>
           <div class="value">${fmt(fd.mean_confidence)}</div>
@@ -325,6 +335,8 @@ function trackCard(t, r, j) {
           <div class="sub">mean; range ${fmt(fd.min_confidence)}–${fmt(fd.max_confidence)} · eye distance ${fd.median_inter_pupillary_px}px</div></div>
       </div>
       ${t.timeline && t.timeline.length > 1 ? timelineSvg(t, r) : ""}
+      ${al.skyra_verdict ? `<div class="small" style="margin-top:8px"><strong>Stage-2 Skyra-RL:</strong> ${esc(al.skyra_verdict)} (p=${fmt(al.skyra_score)}, Stage-1=${fmt(al.stage1_score)})
+        ${al.skyra_artifacts?.length ? `· Artifacts: ${al.skyra_artifacts.map((a) => `<span class="badge warn">${esc(typeof a === "string" ? a : JSON.stringify(a))}</span>`).join(" ")}` : ""}</div>` : ""}
       ${id.per_actor && id.per_actor.length > 1 ? `<details class="small"><summary>Similarity to each actor checked</summary>
         <table><tr><th>Actor</th><th>Track similarity</th><th>Frame range</th><th>References</th></tr>
         ${id.per_actor.map((p) => `<tr><td>${esc(p.actor_name)}</td><td>${fmt(p.track_similarity)}</td><td>${fmt(p.frame_similarity_min)}–${fmt(p.frame_similarity_max)}</td><td>${p.n_references}</td></tr>`).join("")}</table></details>` : ""}

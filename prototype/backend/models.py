@@ -19,7 +19,7 @@ import time
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
@@ -95,15 +95,32 @@ class ModelRegistry:
             ),
             "gend": ComponentStatus(
                 key="gend",
-                stage="AI alteration analysis",
+                stage="AI alteration analysis (GenD backbone)",
                 model=self._gend_label(),
                 requirements=["torch", "transformers", "timm", "safetensors", "huggingface_hub",
-                              f"Hugging Face checkpoint {self._gend_repo() or '(unknown backbone)'} plus its backbone weights (~3 GB, downloaded on first run)"],
+                              f"Hugging Face checkpoint {self._gend_repo() or '(unknown backbone)'} (DINOv3 blocked)"],
+            ),
+            "temporal_head": ComponentStatus(
+                key="temporal_head",
+                stage="Stage-1 Temporal Forensics (P3_Temporal_PE)",
+                model=f"TemporalConsistencyHead BiGRU ({settings.TEMPORAL_HEAD_PATH.name}, T* = {settings.THRESHOLDS['stage1_temporal_threshold']:.4f})",
+                requirements=["torch", "GenD backbone=perception_encoder (yermandy/GenD_PE_L)",
+                              f"{settings.TEMPORAL_HEAD_PATH} (~3.5 MB)"],
+            ),
+            "skyra": ComponentStatus(
+                key="skyra",
+                stage="Stage-2 Vision-Language Reasoning (Skyra-RL)",
+                model=f"JoeLeelyf/Skyra-RL (7B VLM, {'4-bit NF4' if settings.SKYRA_4BIT else 'FP16'}, {settings.SKYRA_FRAMES} frames, {settings.SKYRA_MAX_TOKENS} tokens)",
+                requirements=["CUDA GPU (>=12 GB VRAM)", "transformers>=4.49.0", "qwen-vl-utils",
+                              "bitsandbytes", "FYP_ENABLE_SKYRA=1"],
             ),
         }
         self.scrfd = None
         self.arcface = None
         self.gend = None
+        self.temporal_head = None
+        self.temporal_meta: Dict[str, Any] = {}
+        self.skyra = None
 
     # ------------------------------------------------------------------ GenD helpers
     @staticmethod
@@ -140,6 +157,8 @@ class ModelRegistry:
             st = self.status[key]
             st.state, st.reason, st.details = "not_loaded", None, {}
             setattr(self, key, None)
+            if key == "temporal_head":
+                self.temporal_meta = {}
 
     # ------------------------------------------------------------------ loaders
     def _load_scrfd(self, st: ComponentStatus) -> None:
@@ -195,6 +214,11 @@ class ModelRegistry:
         st.state = "available"
 
     def _load_gend(self, st: ComponentStatus) -> None:
+        if settings.GEND_BACKBONE.lower().strip() in settings.BLOCKED_GEND_BACKBONES:
+            st.state = "disabled"
+            st.reason = ("GenD DINOv3-L is disabled/blocked in this prototype (gated backbone silently "
+                         "falls back to DINOv2 with mismatched tensors). Use perception_encoder or clip_vit_l14.")
+            return
         if settings.DISABLE_GEND:
             st.state, st.reason = "disabled", "Disabled by FYP_DISABLE_GEND=1."
             return
@@ -260,6 +284,102 @@ class ModelRegistry:
         self.gend = det
         st.state = "available"
 
+    def _load_temporal_head(self, st: ComponentStatus) -> None:
+        if settings.DISABLE_TEMPORAL_HEAD:
+            st.state, st.reason = "disabled", "Disabled by FYP_DISABLE_TEMPORAL_HEAD=1."
+            return
+        if settings.GEND_BACKBONE.lower().strip() != "perception_encoder":
+            st.state = "unavailable"
+            st.reason = (f"P3_Temporal_PE requires FYP_GEND_BACKBONE=perception_encoder "
+                         f"(currently '{settings.GEND_BACKBONE}').")
+            return
+        ckpt_path = settings.TEMPORAL_HEAD_PATH
+        if not ckpt_path.exists():
+            st.state = "unavailable"
+            st.reason = f"Temporal head checkpoint not found at '{ckpt_path}'."
+            return
+        missing = _missing_modules(["torch"])
+        if missing:
+            st.state, st.reason = "unavailable", f"Missing Python packages: {', '.join(missing)}"
+            return
+
+        import torch
+        from pipeline.forensics.stage1_heads import NUM_TEMPORAL_CUES, load_head_checkpoint
+
+        dev = str(self.gend.device) if self.gend is not None else ("cuda" if torch.cuda.is_available() else "cpu")
+        head, meta = load_head_checkpoint(str(ckpt_path), device=dev)
+        emb_dim = int(meta.get("emb_dim", 1024))
+        cue_dim = int(meta.get("cue_dim", NUM_TEMPORAL_CUES))
+        num_priors = int(meta.get("num_prior_logits", 1))
+        with torch.no_grad():
+            smoke = head(
+                torch.zeros((1, 4, emb_dim), device=dev),
+                torch.zeros((1, 4, emb_dim), device=dev),
+                torch.zeros((1, 4, cue_dim), device=dev),
+                torch.zeros((1, 4, num_priors), device=dev),
+                torch.ones((1, 4), device=dev),
+                torch.ones((1, 4), dtype=torch.bool, device=dev),
+            )
+        if not torch.isfinite(smoke).all():
+            raise RuntimeError("TemporalConsistencyHead smoke test produced non-finite output.")
+
+        t_star = float(meta.get("frozen_threshold", 0.9564))
+        settings.THRESHOLDS["stage1_temporal_threshold"] = round(t_star, 4)
+        st.details.update({
+            "checkpoint": _file_info(ckpt_path),
+            "arch": meta.get("arch", "TemporalConsistencyHead"),
+            "emb_dim": emb_dim,
+            "cue_dim": cue_dim,
+            "num_prior_logits": num_priors,
+            "d_model": meta.get("d_model", 256),
+            "epoch": meta.get("epoch"),
+            "frozen_threshold": round(t_star, 5),
+            "val_clean_auroc": meta.get("val_clean_auroc"),
+            "val_deg_auroc": meta.get("val_deg_auroc"),
+            "device": dev,
+        })
+        self.temporal_head = head
+        self.temporal_meta = meta
+        st.state = "available"
+
+    def _load_skyra(self, st: ComponentStatus) -> None:
+        if not settings.ENABLE_SKYRA:
+            st.state = "disabled"
+            st.reason = ("Disabled by default (set FYP_ENABLE_SKYRA=1 on a >=12 GB CUDA GPU to enable "
+                         "Stage-2 Skyra-RL escalation).")
+            return
+        missing = _missing_modules(["torch", "transformers", "qwen_vl_utils"])
+        if missing:
+            st.state, st.reason = "unavailable", f"Missing Python packages: {', '.join(missing)}"
+            return
+
+        import torch
+        if not torch.cuda.is_available():
+            st.state = "unavailable"
+            st.reason = "Stage-2 Skyra-RL (7B VLM) requires a CUDA GPU (>=12 GB VRAM); none detected."
+            return
+
+        from pipeline.forensics.skyra_detector import SkyraDetector
+        det = SkyraDetector(
+            model_key="skyra-rl",
+            backend="transformers",
+            load_in_4bit=settings.SKYRA_4BIT,
+            num_frames=settings.SKYRA_FRAMES,
+            max_new_tokens=settings.SKYRA_MAX_TOKENS,
+        )
+        if getattr(det, "model", None) is None:
+            st.state, st.reason = "unavailable", "Skyra-RL model failed to load (see server log)."
+            return
+        st.details.update({
+            "hf_repo": "JoeLeelyf/Skyra-RL",
+            "load_in_4bit": settings.SKYRA_4BIT,
+            "num_frames": settings.SKYRA_FRAMES,
+            "max_new_tokens": settings.SKYRA_MAX_TOKENS,
+            "threshold": settings.THRESHOLDS["stage2_skyra_threshold"],
+        })
+        self.skyra = det
+        st.state = "available"
+
     # ------------------------------------------------------------------ inference helpers
     def gend_scores(self, crops_bgr: List[np.ndarray], batch_size: int = 8) -> List[float]:
         """p(Fake) per crop. Unlike BaseGenDDetector.predict_crops, errors are raised, never turned into 0.0."""
@@ -282,6 +402,74 @@ class ModelRegistry:
                 raise RuntimeError(f"GenD returned {probs.shape[-1]} classes; expected 2 (real, fake).")
             out.extend(float(p) for p in probs[:, 1].cpu().numpy())
         return out
+
+    def gend_embeddings_and_scores(self, crops_bgr: List[np.ndarray], batch_size: int = 8) -> Tuple[np.ndarray, List[float]]:
+        """Extract [N, D] penultimate embeddings and per-crop p(Fake) probabilities (never silent zeros)."""
+        if not crops_bgr:
+            return np.zeros((0, 0), dtype=np.float32), []
+        embs, probs = self.gend.extract_embeddings_and_probs(crops_bgr, batch_size=batch_size)
+        if len(probs) != len(crops_bgr) or embs.shape[0] != len(crops_bgr):
+            raise RuntimeError("GenD backbone returned empty/mismatched embeddings during temporal scoring.")
+        return embs, [float(p) for p in probs]
+
+    def score_temporal_sequence(
+        self,
+        pe_embs: np.ndarray,
+        pe_probs: List[float],
+        bboxes: np.ndarray,
+        timestamps: np.ndarray,
+        quality_weights: np.ndarray,
+    ) -> Tuple[float, float]:
+        """Run TemporalConsistencyHead (`P3_Temporal_PE`) over a track's ordered detections."""
+        import torch
+        from pipeline.forensics.stage1_heads import (
+            compute_masked_emb_deltas_torch,
+            compute_temporal_cues,
+            prob_to_logit,
+        )
+
+        T = len(pe_probs)
+        if T == 0:
+            raise RuntimeError("Cannot run P3_Temporal_PE on an empty sequence.")
+        embs_np = np.asarray(pe_embs, dtype=np.float32)
+        probs_np = np.asarray(pe_probs, dtype=np.float32)
+        bboxes_np = np.asarray(bboxes, dtype=np.float32)
+        ts_np = np.asarray(timestamps, dtype=np.float32)
+        qw_np = np.asarray(quality_weights, dtype=np.float32)
+        vm_np = np.ones((T,), dtype=bool)
+
+        cues_np, _, _ = compute_temporal_cues(
+            embs_np, embs_np, probs_np, probs_np, bboxes_np, ts_np, qw_np, vm_np
+        )
+        num_priors = int(getattr(self.temporal_head, "num_prior_logits", 1))
+        priors_np = prob_to_logit(probs_np)[:, None]
+        if num_priors > 1:
+            priors_np = np.repeat(priors_np, num_priors, axis=1)
+
+        dev = next(self.temporal_head.parameters()).device
+        embs_t = torch.from_numpy(embs_np).unsqueeze(0).to(dev)
+        vm_t = torch.from_numpy(vm_np).unsqueeze(0).to(dev)
+        deltas_t = compute_masked_emb_deltas_torch(embs_t, vm_t)
+        cues_t = torch.from_numpy(cues_np).unsqueeze(0).to(dev)
+        priors_t = torch.from_numpy(priors_np).unsqueeze(0).to(dev)
+        qw_t = torch.from_numpy(qw_np).unsqueeze(0).to(dev)
+
+        with torch.no_grad():
+            logit = self.temporal_head(embs_t, deltas_t, cues_t, priors_t, qw_t, vm_t).squeeze()
+            prob = float(torch.sigmoid(logit).item())
+
+        t_star = float(self.temporal_meta.get("frozen_threshold", settings.THRESHOLDS["stage1_temporal_threshold"]))
+        return prob, t_star
+
+    def skyra_analyze_video(self, video_path: Path) -> Dict[str, Any]:
+        """Run Stage-2 Skyra-RL full-scene VLM verification on a video file."""
+        res = self.skyra.predict_video(str(video_path))
+        return {
+            "score": float(res.get("score", 0.5)),
+            "verdict": str(res.get("verdict", "Error")),
+            "reasoning": str(res.get("reasoning", "")),
+            "artifacts": list(res.get("artifacts", [])),
+        }
 
 
 registry = ModelRegistry()
