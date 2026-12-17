@@ -75,7 +75,9 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}
         run: python -m pytest prototype/tests -q -rs
       - name: Check front-end JavaScript syntax
-        run: node --check prototype/frontend/app.js
+        run: |
+          node --check prototype/frontend/app.js
+          node --check prototype/frontend/demo-backend.js
 
   scraper:
     name: Scraper tests (PostgreSQL)

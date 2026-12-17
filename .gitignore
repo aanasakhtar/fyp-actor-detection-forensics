@@ -131,3 +131,4 @@ scraper/video_storage/
 CLAUDE.local.md
 .claude/settings.local.json
 
+_site/
