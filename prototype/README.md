@@ -122,7 +122,7 @@ photos, evidence frames or model outputs.
 | **ArcFace R50** | Identity embeddings (512-d) | same | `~/.insightface/models/buffalo_l/w600k_r50.onnx` (same pack) |
 | **GenD PE-L (default w/ Temporal Head)** | Penultimate features & frame scores | `torch`, `transformers`, `timm`, `safetensors`, `huggingface_hub` | Hugging Face `yermandy/GenD_PE_L` (~2.5 GB total in HF cache; falls back to `yermandy/GenD_CLIP_L_14` if temporal head disabled) |
 | **Stage-1 `P3_Temporal_PE`** | Temporal BiGRU compression-robust forensics | `torch` | `weights/p3_temporal_pe.pt` (3.5 MB checkpoint, `T* = 0.9564`, trained on 4,320 videos) |
-| **Stage-2 `Skyra-RL` (opt-in GPU)** | Full-scene VLM verification & no-face AI screening | `torch` (CUDA ≥ 12 GB), `transformers>=4.49.0`, `qwen-vl-utils`, `bitsandbytes` | Hugging Face `JoeLeelyf/Skyra-RL` (4-bit NF4, 16 frames, 512 tokens) |
+| **Stage-2 `Skyra-RL` (opt-in GPU)** | Full-scene VLM verification & no-face AI screening | `torch` (CUDA ≥ 12 GB), `transformers>=4.49.0`, `qwen-vl-utils`, `bitsandbytes` | Hugging Face `JoeLeelyf/Skyra-RL` (4-bit NF4, 16 frames, 1024 tokens) |
 
 > **DINOv3 Permanently Disabled (`dinov3_vitl16` Blocked):** `facebook/dinov3-vitl16-pretrain-lvd1689m` is gated and the
 > upstream loader falls back silently to `facebook/dinov2-large` with 437 mismatched checkpoint tensors. The prototype
@@ -147,7 +147,7 @@ Licences: the InsightFace `buffalo_l` weights are for non-commercial research us
 | `FYP_ENABLE_SKYRA` | `0` | `1` enables Stage-2 `Skyra-RL` verification when Stage 1 is below `T*` or no faces are found (requires CUDA ≥ 12 GB) |
 | `FYP_SKYRA_4BIT` | `1` | Load `Skyra-RL` in 4-bit NF4 (`1`) or FP16 (`0`) |
 | `FYP_SKYRA_FRAMES` | `16` | Uniform frames sampled for `Skyra-RL` |
-| `FYP_SKYRA_MAX_TOKENS` | `512` | Max generation tokens for `Skyra-RL` reasoning + verdict |
+| `FYP_SKYRA_MAX_TOKENS` | `1024` | Max generation tokens for `Skyra-RL` reasoning + verdict. At `512`, long multi-scene clips can end mid-reasoning with no `<answer>`, so Stage 2 reports a failure |
 | `FYP_MAX_FRAMES` | `32` (from `configs/dataset.yaml`) | Max sampled frames per video (2 fps up to this cap) |
 | `FYP_MAX_UPLOAD_MB` | `500` | Upload size limit |
 | `FYP_CORS_ORIGINS` | unset | Comma-separated browser origins allowed to call this server from another site, e.g. `https://aanasakhtar.github.io` for the GitHub Pages copy. Unset means same origin only |

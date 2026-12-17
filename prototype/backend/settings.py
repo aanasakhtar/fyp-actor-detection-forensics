@@ -62,7 +62,9 @@ DISABLE_TEMPORAL_HEAD = os.environ.get("FYP_DISABLE_TEMPORAL_HEAD", "0") == "1"
 ENABLE_SKYRA = os.environ.get("FYP_ENABLE_SKYRA", "0") == "1"
 SKYRA_4BIT = os.environ.get("FYP_SKYRA_4BIT", "1") == "1"
 SKYRA_FRAMES = int(os.environ.get("FYP_SKYRA_FRAMES", "16"))
-SKYRA_MAX_TOKENS = int(os.environ.get("FYP_SKYRA_MAX_TOKENS", "512"))
+# 1024, the detector's own default: at 512 Skyra-RL can run out of tokens mid-reasoning on long,
+# multi-scene clips and never write its <answer>, which leaves Stage 2 without a verdict.
+SKYRA_MAX_TOKENS = int(os.environ.get("FYP_SKYRA_MAX_TOKENS", "1024"))
 
 # GenD backbone: prefer perception_encoder whenever P3_Temporal_PE weights are present,
 # unless explicitly overridden by FYP_GEND_BACKBONE.

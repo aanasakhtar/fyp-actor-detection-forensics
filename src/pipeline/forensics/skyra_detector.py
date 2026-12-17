@@ -100,22 +100,68 @@ def extract_skyra_think(response: str) -> str:
     return response.strip()
 
 
+_SKYRA_TAG_RE = re.compile(r"<(type|t|bbox)>(.*?)</\1>", re.DOTALL | re.IGNORECASE)
+_SKYRA_TAG_KEYS = {"type": "type", "t": "time", "bbox": "bbox"}
+# Tags of one finding are joined by short connectors such as " in ", " at " or ", ".
+# A longer gap means the next tag belongs to a different sentence or finding.
+_SKYRA_TAG_MAX_GAP = 60
+
+
 def extract_skyra_artifacts(response: str) -> List[Dict[str, str]]:
-    """Parse grounded <type>... in <t>... at <bbox>... tags from Skyra CoT output."""
+    """Parse grounded <type>/<t>/<bbox> findings from Skyra CoT output.
+
+    The system prompt asks for ``<type>..</type> in <t>..</t> at <bbox>..</bbox>``, but the
+    model sometimes writes the time and box first (``<t>..</t> at <bbox>..</bbox> ... <type>..</type>``).
+    Adjacent tags are grouped into one finding whatever their order; a group ends when a tag kind
+    repeats or when more than ``_SKYRA_TAG_MAX_GAP`` characters separate two tags. Only groups with a
+    ``<type>`` are returned; a missing time or box is returned as an empty string. A time/box written
+    sentences away from its ``<type>``, with no other tag between them, is joined to that type.
+    """
     if not response:
         return []
-    pattern = re.compile(
-        r"<type>(.*?)</type>\s*in\s*<t>(.*?)</t>\s*at\s*<bbox>(.*?)</bbox>",
-        re.DOTALL | re.IGNORECASE,
-    )
-    artifacts: List[Dict[str, str]] = []
-    for m in pattern.finditer(response):
-        artifacts.append({
-            "type": m.group(1).strip(),
-            "time": m.group(2).strip(),
-            "bbox": m.group(3).strip(),
-        })
-    return artifacts
+    groups: List[Dict[str, str]] = []
+    current: Dict[str, str] = {}
+    last_end = None
+    for m in _SKYRA_TAG_RE.finditer(response):
+        key = _SKYRA_TAG_KEYS[m.group(1).lower()]
+        gap_too_long = last_end is not None and (m.start() - last_end) > _SKYRA_TAG_MAX_GAP
+        if current and (key in current or gap_too_long):
+            groups.append(current)
+            current = {}
+        current[key] = m.group(2).strip()
+        last_end = m.end()
+    if current:
+        groups.append(current)
+
+    # A location written apart from its type ("In <t>..</t> at <bbox>..</bbox>, the person ... This is
+    # <type>..</type>.") leaves a location-only group next to a type-only group with no other tag between
+    # them: join the two. A location next to a complete finding (e.g. a region the model cleared) is dropped.
+    def _loc_only(g: Dict[str, str]) -> bool:
+        return "type" not in g and ("time" in g or "bbox" in g)
+
+    def _type_only(g: Dict[str, str]) -> bool:
+        return set(g) == {"type"}
+
+    merged: List[Dict[str, str]] = []
+    i = 0
+    while i < len(groups):
+        g = groups[i]
+        if _loc_only(g) and i + 1 < len(groups) and _type_only(groups[i + 1]):
+            merged.append({**g, **groups[i + 1]})
+            i += 2
+            continue
+        if _loc_only(g) and merged and _type_only(merged[-1]):
+            merged[-1] = {**merged[-1], **g}
+            i += 1
+            continue
+        merged.append(g)
+        i += 1
+
+    return [
+        {"type": g["type"], "time": g.get("time", ""), "bbox": g.get("bbox", "")}
+        for g in merged
+        if g.get("type")
+    ]
 
 
 def _logsumexp_1d(vals: np.ndarray) -> float:
@@ -507,6 +553,15 @@ class SkyraVideoDetector:
             ids = tok.encode(w, add_special_tokens=False)
             if len(ids) == 1:
                 real_ids.add(ids[0])
+        # Qwen's BPE merges the closing ">" of "<answer>" with the verdict's first letter, so
+        # "<answer>Fake</answer>" is generated as "<", "answer", ">F", "ake", ... and none of the
+        # whole-word ids above appear. Add those first pieces (">F"/">f", ">R"/">r") as verdict tokens.
+        for w, bucket in ((">Fake", fake_ids), (">fake", fake_ids), (">Real", real_ids), (">real", real_ids)):
+            ids = tok.encode(w, add_special_tokens=False)
+            if len(ids) >= 2:
+                first = tok.decode([ids[0]])
+                if len(first) > 1 and first.startswith(">") and w.startswith(first):
+                    bucket.add(ids[0])
         self.fake_token_ids = sorted(fake_ids)
         self.real_token_ids = sorted(real_ids)
 
@@ -616,7 +671,9 @@ class SkyraVideoDetector:
             for idx in range(len(gen_token_ids) - 1, -1, -1):
                 tid = int(gen_token_ids[idx])
                 if tid in self.fake_token_ids or tid in self.real_token_ids:
-                    prefix = tok.decode(gen_token_ids[max(0, idx - 8):idx], skip_special_tokens=True)
+                    # Include the verdict token itself: when it is a merged piece such as ">F",
+                    # the ">" that closes "<answer>" is inside it, not in the prefix.
+                    prefix = tok.decode(gen_token_ids[max(0, idx - 8):idx + 1], skip_special_tokens=True)
                     if "<answer>" in prefix or idx >= len(gen_token_ids) - 6:
                         if idx < len(step_scores):
                             logits_vec = step_scores[idx][0].detach().float().cpu().numpy()
