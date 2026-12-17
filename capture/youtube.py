@@ -24,7 +24,7 @@ class MediaUnavailable(RuntimeError):
     """Private, removed, members-only, region/age locked ... permanent for this video."""
 
 
-BLOCKED_MARKERS = ("confirm you're not a bot", "confirm you’re not a bot", "sign in to confirm you",
+BLOCKED_MARKERS = ("confirm you're not a bot", "confirm you’re not a bot", "confirm that you're not a bot",
                    "http error 429", "too many requests")
 UNAVAILABLE_MARKERS = ("private video", "video unavailable", "has been removed", "account associated",
                        "terminated", "members-only", "join this channel", "copyright", "not available in your country",
@@ -34,10 +34,10 @@ UNAVAILABLE_MARKERS = ("private video", "video unavailable", "has been removed",
 
 def classify_error(e):
     msg = str(e).lower()
+    if any(m in msg for m in UNAVAILABLE_MARKERS):      # per-video problems first (e.g. "confirm your age")
+        return MediaUnavailable(str(e)[:300])
     if any(m in msg for m in BLOCKED_MARKERS):
         return YouTubeBlocked(str(e)[:300])
-    if any(m in msg for m in UNAVAILABLE_MARKERS):
-        return MediaUnavailable(str(e)[:300])
     return e
 
 
@@ -54,6 +54,7 @@ def with_retries(fn, *args, tries=3, base=5, **kw):
 
 
 _FFMPEG_BROKEN = False
+_CLIP_BROKEN = False
 
 
 def pause():
@@ -61,8 +62,23 @@ def pause():
         time.sleep(config.REQUEST_PAUSE_SEC)
 
 
+class _YtdlpLogger:
+    """Keep yt-dlp's own ERROR/WARNING lines out of the console; the pipeline reports problems itself."""
+    def debug(self, msg):
+        pass
+
+    def info(self, msg):
+        pass
+
+    def warning(self, msg):
+        log.debug("yt-dlp: %s", msg)
+
+    def error(self, msg):
+        log.debug("yt-dlp: %s", msg)
+
+
 def _ydl_opts(**extra):
-    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "retries": 3,
+    opts = {"quiet": True, "no_warnings": True, "skip_download": True, "retries": 3, "logger": _YtdlpLogger(),
             "socket_timeout": 30, "noplaylist": True, "ignoreerrors": False}
     if config.COOKIES_FILE:
         opts["cookiefile"] = config.COOKIES_FILE
@@ -205,7 +221,7 @@ class YouTubeSource:
         Tries, in order: cut clip (needs ffmpeg) -> full video merged (needs ffmpeg) -> single progressive
         mp4 (no ffmpeg at all). If ffmpeg crashes (seen on some Windows builds) the next way is used, and
         ffmpeg is skipped for the rest of the session."""
-        global _FFMPEG_BROKEN
+        global _FFMPEG_BROKEN, _CLIP_BROKEN
         out_dir = Path(out_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         h = config.MAX_HEIGHT
@@ -218,7 +234,7 @@ class YouTubeSource:
         if end is None and config.CLIP_SECONDS:
             end = config.CLIP_SECONDS
         plans = []
-        if have_ffmpeg and (start or end):
+        if have_ffmpeg and (start or end) and not _CLIP_BROKEN:
             from yt_dlp.utils import download_range_func
             plans.append(("clip", dict(format=merged_fmt, merge_output_format="mp4", force_keyframes_at_cuts=True,
                                        download_ranges=download_range_func(None, [(start or 0, end or float("inf"))]))))
@@ -245,6 +261,8 @@ class YouTubeSource:
                         log.warning("download (%s) failed because of ffmpeg, trying without it: %s", name, str(e)[:120])
                         if name == "full":
                             _FFMPEG_BROKEN = True
+                        elif name == "clip":
+                            _CLIP_BROKEN = True          # don't try cutting again this session
                         last = e
                         continue
                     raise err from e

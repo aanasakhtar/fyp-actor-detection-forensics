@@ -124,8 +124,11 @@ def main(argv=None):
     elif args.cmd == "capture":
         for aid in targets():
             print(f"Capturing {aid} ...")
-            print(json.dumps(pipeline.run_capture(conn, aid, limit_per_query=args.per_query,
-                                                  max_downloads=args.max_downloads, progress=_print_progress), indent=2))
+            try:
+                print(json.dumps(pipeline.run_capture(conn, aid, limit_per_query=args.per_query,
+                                                      max_downloads=args.max_downloads, progress=_print_progress), indent=2))
+            except Exception as e:                     # one actor failing must not stop the others
+                print(f"  !! {aid} stopped: {str(e)[:300]}")
     elif args.cmd == "submit":
         vid = pipeline.submit_url(conn, args.actor_id, args.url, label=args.label, note=args.note)
         v = db.get_video(conn, vid)

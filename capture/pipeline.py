@@ -94,8 +94,8 @@ def ingest(conn, profile, source, video_id, query, intent, track, run_id=None, f
         rec = source.fetch_metadata(video_id)
     except YouTubeBlocked:
         raise
-    except Exception as e:
-        log.info("metadata failed for %s: %s", video_id, e)
+    except Exception as e:                        # age-restricted, private, removed ... skip this one video
+        log.info("skipping %s: %s", video_id, str(e)[:150])
         return None
     rec.update(actor_id=actor_id, query=query, query_intent=intent, track=track, run_id=run_id)
     metadata.annotate(rec, profile)

@@ -474,3 +474,21 @@ def test_retry_command(env):
     xid = db.find_video(conn, "test-actor", "x1")["id"]                # filtered_out, forced by id
     pipeline.retry(conn, ids=[xid], source=src)
     assert db.get_video(conn, xid)["status"] == "actor_not_present"
+
+
+def test_age_restricted_is_skipped_not_blocked(env):
+    from capture.youtube import classify_error, MediaUnavailable, YouTubeBlocked
+    age = Exception("ERROR: [youtube] 0G2jAT_Wrew: Sign in to confirm your age. This video may be inappropriate")
+    bot = Exception("ERROR: [youtube] x: Sign in to confirm you're not a bot. Use --cookies-from-browser")
+    assert isinstance(classify_error(age), MediaUnavailable)
+    assert isinstance(classify_error(bot), YouTubeBlocked)
+    conn, db, pipeline, src = env["conn"], env["db"], env["pipeline"], env["source"]
+    real_fetch = src.fetch_metadata
+
+    def fetch(vid):
+        if vid == "r1":
+            raise classify_error(age)
+        return real_fetch(vid)
+    src.fetch_metadata = fetch
+    new = pipeline.discover(conn, "test-actor", src)          # must not raise
+    assert len(new) == 8 and db.find_video(conn, "test-actor", "r1") is None
