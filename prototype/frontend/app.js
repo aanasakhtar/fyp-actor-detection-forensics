@@ -250,6 +250,11 @@ function renderJob(j) {
             ${r.stage2_video_result.artifacts?.length ? `<div class="small" style="margin-top:6px">Artifacts: ${r.stage2_video_result.artifacts.map((a) => `<span class="badge warn">${esc(typeof a === "string" ? a : JSON.stringify(a))}</span>`).join(" ")}</div>` : ""}
             ${r.stage2_video_result.reasoning ? `<details class="small" style="margin-top:6px"><summary>Skyra-RL reasoning</summary><p>${esc(r.stage2_video_result.reasoning)}</p></details>` : ""}
           </div>` : ""}
+          ${r.stage2_video_result && r.stage2_video_result.state === "failed" ? `<div class="panel" style="margin-top:14px">
+            <h3>Stage-2 Skyra-RL full-scene VLM verification <span class="badge">failed</span></h3>
+            <div class="small">Skyra-RL was triggered (${esc(r.stage2_video_result.triggered_by === "no_face" ? "no face detected" : "Stage-1 uncertain")}) but produced no verdict, so no Stage-2 score is shown. Stage-1 results above are unchanged.</div>
+            <div class="small mono" style="margin-top:6px">${esc(r.stage2_video_result.reason || "")}</div>
+          </div>` : ""}
         </div>
         ${!running && r.frames ? `<div class="panel"><h2>Sampled frames</h2>${framesStrip(r)}</div>` : ""}
       </div>

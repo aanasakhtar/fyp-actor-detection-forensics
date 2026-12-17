@@ -282,3 +282,154 @@ def test_hybrid_cascade_stage1_exit_and_stage2_rescue(tmp_path, monkeypatch):
     assert len(calls3) == 1
     assert res3["outcome"] == {"identity": "no_faces", "alteration": "possible_alteration"}
     assert res3["stage2_video_result"]["triggered_by"] == "no_face"
+
+
+def test_skyra_loader_uses_real_detector_class(tmp_path, monkeypatch):
+    """Runs the real _load_skyra path against pipeline.forensics.skyra_detector.
+
+    Only the 7B weight download is stubbed out, so a wrong class name or constructor
+    argument fails here (the cascade test below mocks the registry and cannot catch it).
+    """
+    torch = pytest.importorskip("torch")
+    monkeypatch.setenv("FYP_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FYP_ENABLE_SKYRA", "1")
+    for m in [m for m in sys.modules if m.startswith("prototype")]:
+        del sys.modules[m]
+    from prototype.backend import models, settings
+    from pipeline.forensics import skyra_detector
+
+    # qwen_vl_utils and a GPU are not needed to check the wiring.
+    monkeypatch.setattr(models, "_missing_modules", lambda names: [])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    loaded = []
+
+    def _fake_load(self):
+        loaded.append(self)
+        self.model = object()
+    monkeypatch.setattr(skyra_detector.SkyraVideoDetector, "_load_model", _fake_load)
+
+    st = models.registry.ensure("skyra")
+    assert st.state == "available", st.reason
+    det = models.registry.skyra
+    assert isinstance(det, skyra_detector.SkyraVideoDetector)
+    assert loaded == [det]
+    assert det.model_id == skyra_detector.SKYRA_RL_MODEL_ID == "JoeLeelyf/Skyra-RL"
+    assert det.backend == "transformers"
+    assert det.load_in_4bit is settings.SKYRA_4BIT
+    assert det.num_frames == settings.SKYRA_FRAMES
+    assert det.max_new_tokens == settings.SKYRA_MAX_TOKENS
+    assert st.details["hf_repo"] == "JoeLeelyf/Skyra-RL"
+
+
+def test_skyra_loader_reports_unavailable_when_weights_do_not_load(tmp_path, monkeypatch):
+    torch = pytest.importorskip("torch")
+    monkeypatch.setenv("FYP_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FYP_ENABLE_SKYRA", "1")
+    for m in [m for m in sys.modules if m.startswith("prototype")]:
+        del sys.modules[m]
+    from prototype.backend import models
+    from pipeline.forensics import skyra_detector
+
+    monkeypatch.setattr(models, "_missing_modules", lambda names: [])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(skyra_detector.SkyraVideoDetector, "_load_model", lambda self: None)
+
+    st = models.registry.ensure("skyra")
+    assert st.state == "unavailable"
+    assert models.registry.skyra is None
+
+
+@pytest.mark.parametrize("raw", [
+    {"score": 0.50, "verdict": "Error", "reasoning": "Inference error: CUDA out of memory", "artifacts": []},
+    {"score": 0.50, "verdict": "Uncertain", "reasoning": "", "artifacts": []},
+    {"verdict": "Fake", "reasoning": "", "artifacts": []},
+])
+def test_skyra_placeholder_result_is_not_a_score(tmp_path, monkeypatch, raw):
+    """predict_video returns 0.50 / "Error" on failure; that must not reach the UI as a score."""
+    monkeypatch.setenv("FYP_DATA_DIR", str(tmp_path / "data"))
+    for m in [m for m in sys.modules if m.startswith("prototype")]:
+        del sys.modules[m]
+    from prototype.backend import models
+
+    class _Det:
+        def predict_video(self, path):
+            return dict(raw)
+    reg = models.ModelRegistry()
+    reg.skyra = _Det()
+    with pytest.raises(models.SkyraInferenceError):
+        reg.skyra_analyze_video(tmp_path / "v.mp4")
+
+
+def test_skyra_failure_marks_stage2_failed_and_keeps_stage1(tmp_path, monkeypatch):
+    import numpy as np
+    import cv2
+    from pipeline.detection.detection_utils import FaceDetection
+
+    monkeypatch.setenv("FYP_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FYP_GEND_BACKBONE", "perception_encoder")
+    for m in [m for m in sys.modules if m.startswith("prototype")]:
+        del sys.modules[m]
+    from prototype.backend import analysis, models
+
+    vid = tmp_path / "clip.mp4"
+    w = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 4, (160, 160))
+    for _ in range(8):
+        w.write(np.full((160, 160, 3), 128, dtype=np.uint8))
+    w.release()
+
+    kps = np.array([[55, 65], [105, 65], [80, 90], [60, 115], [100, 115]], dtype=np.float32)
+    ref_emb = np.ones((512,), dtype=np.float32) / np.sqrt(512)
+    actors = [{"id": 1, "name": "Test Actor", "embeddings": [ref_emb.tolist()]}]
+
+    class _FakeSCRFD:
+        def __init__(self, has_face):
+            self.has_face = has_face
+        def detect_frame(self, img, fi=0, ts=0.0):
+            if not self.has_face:
+                return []
+            return [FaceDetection(fi, ts, np.array([30.0, 30.0, 130.0, 130.0], dtype=np.float32), 0.99, kps.copy())]
+
+    class _FakeArcFace:
+        def extract_embedding(self, crop):
+            return ref_emb.copy()
+
+    class _ErrorSkyra:
+        """Mimics SkyraVideoDetector.predict_video after an inference exception."""
+        def predict_video(self, path):
+            return {"score": 0.50, "verdict": "Error", "reasoning": "Inference error: CUDA out of memory",
+                    "artifacts": [], "raw_response": ""}
+
+    def _run(has_face):
+        reg = models.registry
+        reg.scrfd = _FakeSCRFD(has_face)
+        reg.arcface = _FakeArcFace()
+        reg.gend = object()
+        reg.temporal_head = object()
+        reg.skyra = _ErrorSkyra()
+        for k in ("scrfd", "arcface", "gend", "temporal_head", "skyra"):
+            reg.status[k].state = "available"
+        monkeypatch.setattr(models.ModelRegistry, "ensure", lambda self, key: self.status[key])
+        monkeypatch.setattr(models.ModelRegistry, "gend_embeddings_and_scores",
+                            lambda self, crops, batch_size=8: (np.zeros((len(crops), 16), dtype=np.float32), [0.5] * len(crops)))
+        monkeypatch.setattr(models.ModelRegistry, "score_temporal_sequence", lambda self, **kw: (0.20, 0.9564))
+        stages = []
+        res = analysis.analyse_video(vid, actors if has_face else [], 1, lambda *a: stages.append(a))
+        return res
+
+    # Uncertain Stage-1 face track escalates, Skyra errors: Stage-1 result stays, no Skyra score.
+    res = _run(has_face=True)
+    alt = res["tracks"][0]["alteration"]
+    assert res["stage2_video_result"]["state"] == "failed"
+    assert "Error" in res["stage2_video_result"]["reason"]
+    assert "score" not in res["stage2_video_result"]
+    assert alt["decided_by"] == "Stage1_Only (Stage2 failed)"
+    assert alt["score"] == pytest.approx(0.20, abs=1e-3)
+    assert not any(k.startswith("skyra_") for k in alt)
+    assert any("Skyra-RL verification failed" in lim for lim in res["limitations"])
+    assert models.registry.status["skyra"].state == "available"  # the model loaded; this run failed
+
+    # No-face escalation with a Skyra error: no alteration verdict is invented.
+    res_nf = _run(has_face=False)
+    assert res_nf["stage2_video_result"]["state"] == "failed"
+    assert res_nf["stage2_video_result"]["triggered_by"] == "no_face"
+    assert res_nf["outcome"]["alteration"] != "possible_alteration"

@@ -29,6 +29,10 @@ if str(settings.SRC_DIR) not in sys.path:
     sys.path.insert(0, str(settings.SRC_DIR))
 
 
+class SkyraInferenceError(RuntimeError):
+    """Skyra-RL ran but produced no usable Real/Fake verdict."""
+
+
 @dataclass
 class ComponentStatus:
     key: str
@@ -359,9 +363,9 @@ class ModelRegistry:
             st.reason = "Stage-2 Skyra-RL (7B VLM) requires a CUDA GPU (>=12 GB VRAM); none detected."
             return
 
-        from pipeline.forensics.skyra_detector import SkyraDetector
-        det = SkyraDetector(
-            model_key="skyra-rl",
+        from pipeline.forensics.skyra_detector import SKYRA_RL_MODEL_ID, SkyraVideoDetector
+        det = SkyraVideoDetector(
+            model_id=SKYRA_RL_MODEL_ID,
             backend="transformers",
             load_in_4bit=settings.SKYRA_4BIT,
             num_frames=settings.SKYRA_FRAMES,
@@ -371,7 +375,7 @@ class ModelRegistry:
             st.state, st.reason = "unavailable", "Skyra-RL model failed to load (see server log)."
             return
         st.details.update({
-            "hf_repo": "JoeLeelyf/Skyra-RL",
+            "hf_repo": SKYRA_RL_MODEL_ID,
             "load_in_4bit": settings.SKYRA_4BIT,
             "num_frames": settings.SKYRA_FRAMES,
             "max_new_tokens": settings.SKYRA_MAX_TOKENS,
@@ -462,14 +466,23 @@ class ModelRegistry:
         return prob, t_star
 
     def skyra_analyze_video(self, video_path: Path) -> Dict[str, Any]:
-        """Run Stage-2 Skyra-RL full-scene VLM verification on a video file."""
+        """Run Stage-2 Skyra-RL full-scene VLM verification on a video file.
+
+        SkyraVideoDetector.predict_video returns score 0.50 with verdict "Error" when inference
+        fails. That placeholder is not a model output, so it is raised as SkyraInferenceError
+        instead of being shown as a Stage-2 result.
+        """
         res = self.skyra.predict_video(str(video_path))
+        verdict = str(res.get("verdict", ""))
+        if verdict not in ("Real", "Fake") or "score" not in res:
+            raise SkyraInferenceError(
+                f"Skyra-RL returned no usable verdict ({verdict or 'none'}): "
+                f"{str(res.get('reasoning', ''))[:300]}")
         return {
-            "score": float(res.get("score", 0.5)),
-            "verdict": str(res.get("verdict", "Error")),
+            "score": float(res["score"]),
+            "verdict": verdict,
             "reasoning": str(res.get("reasoning", "")),
             "artifacts": list(res.get("artifacts", [])),
         }
-
 
 registry = ModelRegistry()
