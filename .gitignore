@@ -122,3 +122,6 @@ results/*
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# Prototype runtime data (uploads, evidence, SQLite)
+prototype/data/
