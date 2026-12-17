@@ -211,6 +211,38 @@ def test_skyra_score_reads_merged_answer_token():
     assert 0.98 < p < 1.0
 
 
+class _FakeQwenTokenizerRealSplit(_FakeQwenTokenizer):
+    """As on the real Qwen2.5 tokenizer: '>Real' encodes as '>' + 'Real', though '>R' is a vocab token."""
+
+    def encode(self, text, add_special_tokens=False):
+        if text in (">Real", ">real"):
+            return [self.vocab[">"], self.vocab[text[1:]]]
+        return super().encode(text, add_special_tokens)
+
+
+def test_skyra_score_weighs_merged_real_piece():
+    # On the real run ">R" (18.01) was the model's Real alternative to ">F" (37.19). Without it the
+    # score compared ">F" only with whole-word "Real" and came out 0.9992 instead of about 0.992.
+    tok = _FakeQwenTokenizerRealSplit()
+    det = SkyraVideoDetector.__new__(SkyraVideoDetector)
+    det.processor = type("P", (), {"tokenizer": tok})()
+    det._collect_verdict_token_ids()
+    assert tok.vocab[">R"] in det.real_token_ids and tok.vocab[">r"] in det.real_token_ids
+    assert tok.vocab[">F"] in det.fake_token_ids
+    assert tok.vocab[">"] not in det.real_token_ids + det.fake_token_ids
+
+    gen = [tok.vocab[t] for t in [".", "</", "think", ">", "<", "answer", ">F", "ake", "</", "answer", ">"]]
+    logits = np.full(len(tok.vocab) + 1, -50.0, dtype=np.float32)
+    logits[tok.vocab[">F"]] = 37.19
+    logits[tok.vocab[">R"]] = 18.01
+    logits[tok.vocab["Fake"]] = 18.99
+    logits[tok.vocab["Real"]] = 7.73
+    scores = [(_Logits(np.zeros_like(logits)),) for _ in gen]
+    scores[6] = (_Logits(logits),)
+    p = det._extract_score_from_transformers_output(gen, tuple(scores), "Fake")
+    assert 0.990 < p < 0.994
+
+
 def test_laplacian_sharpness_and_frame_selection():
     flat = np.full((64, 64, 3), 128, dtype=np.uint8)
     rng = np.random.RandomState(42)
