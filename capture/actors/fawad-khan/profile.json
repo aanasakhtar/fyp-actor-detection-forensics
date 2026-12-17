@@ -1,0 +1,83 @@
+{
+  "id": "fawad-khan",
+  "name": "Fawad Khan",
+  "aliases": [
+    "Fawad Afzal Khan",
+    "فواد خان"
+  ],
+  "bio": "Pakistani actor (Zindagi Gulzar Hai, Humsafar, Barzakh, The Legend of Maula Jatt).",
+  "keywords": [
+    "Zindagi Gulzar Hai",
+    "Humsafar",
+    "Barzakh",
+    "Maula Jatt",
+    "Kapoor & Sons",
+    "Abir Gulaal"
+  ],
+  "official_channels": [],
+  "trusted_channels": [
+    {
+      "name": "HUM TV"
+    },
+    {
+      "name": "ARY Digital HD"
+    },
+    {
+      "name": "Har Pal Geo"
+    },
+    {
+      "name": "Geo Entertainment"
+    },
+    {
+      "name": "Green TV Entertainment"
+    },
+    {
+      "name": "Express TV"
+    },
+    {
+      "name": "Hum Network"
+    },
+    {
+      "name": "ARY Digital"
+    },
+    {
+      "name": "Something Haute"
+    },
+    {
+      "name": "FHM Pakistan"
+    },
+    {
+      "name": "Mashion"
+    },
+    {
+      "name": "Netflix India"
+    },
+    {
+      "name": "ZEE5"
+    },
+    {
+      "name": "Zindagi"
+    }
+  ],
+  "real_queries": [
+    "Fawad Khan interview",
+    "Fawad Khan drama scene",
+    "Fawad Khan behind the scenes",
+    "Fawad Khan press conference",
+    "Fawad Khan shorts"
+  ],
+  "fake_queries": [
+    "Fawad Khan deepfake",
+    "Fawad Khan AI video",
+    "Fawad Khan AI generated video",
+    "Fawad Khan face swap",
+    "Fawad Khan AI trend video",
+    "فواد خان اے آئی ویڈیو"
+  ],
+  "reference_videos": [],
+  "consent": {
+    "simulated": true,
+    "note": "Public figure simulated as an onboarded actor for the FYP demo. Reference media is hand-picked from public appearances; nothing is redistributed."
+  },
+  "_how_to_add_references": "Put 5-10 clear, front-facing photos in references/images/ and/or add {\"url\": \"https://www.youtube.com/watch?v=...\", \"start\": 10, \"end\": 40} entries (segments where ONLY this actor is on screen) to reference_videos, then run: python -m capture.cli enroll fawad-khan"
+}

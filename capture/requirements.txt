@@ -1,0 +1,20 @@
+# Capture pipeline (works on Windows / macOS / Linux, Python 3.10+)
+yt-dlp>=2026.12.0
+fastapi>=0.110
+uvicorn>=0.27
+python-multipart>=0.0.9
+numpy>=1.23
+opencv-python-headless>=4.8
+# Face verification (same models as the AI pipeline: SCRFD + ArcFace buffalo_l, auto-download ~280 MB)
+insightface>=0.7.3
+onnxruntime>=1.15
+# tests
+pytest
+httpx
+# PostgreSQL driver (server). Not needed for the local SQLite fallback.
+psycopg[binary]>=3.1
+# Optional: S3-compatible media storage (CAPTURE_STORAGE=s3)
+# boto3
+# Optional: Google Drive media storage (CAPTURE_STORAGE=gdrive)
+google-api-python-client>=2.100
+google-auth-oauthlib>=1.2

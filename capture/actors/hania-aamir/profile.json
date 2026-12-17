@@ -1,0 +1,84 @@
+{
+  "id": "hania-aamir",
+  "name": "Hania Aamir",
+  "aliases": [
+    "Hania Amir",
+    "Haniya Aamir",
+    "Hania Aamer",
+    "ہانیہ عامر"
+  ],
+  "bio": "Pakistani film and television actress (Mere Humsafar, Kabhi Main Kabhi Tum).",
+  "keywords": [
+    "Mere Humsafar",
+    "Kabhi Main Kabhi Tum",
+    "Sardaar Ji 3",
+    "Mujhe Pyaar Hua Tha",
+    "Ishqiya"
+  ],
+  "official_channels": [],
+  "trusted_channels": [
+    {
+      "name": "HUM TV"
+    },
+    {
+      "name": "ARY Digital HD"
+    },
+    {
+      "name": "Har Pal Geo"
+    },
+    {
+      "name": "Geo Entertainment"
+    },
+    {
+      "name": "Green TV Entertainment"
+    },
+    {
+      "name": "Express TV"
+    },
+    {
+      "name": "Hum Network"
+    },
+    {
+      "name": "ARY Digital"
+    },
+    {
+      "name": "Something Haute"
+    },
+    {
+      "name": "FHM Pakistan"
+    },
+    {
+      "name": "Mashion"
+    },
+    {
+      "name": "Netflix India"
+    },
+    {
+      "name": "ZEE5"
+    },
+    {
+      "name": "Zindagi"
+    }
+  ],
+  "real_queries": [
+    "Hania Aamir interview",
+    "Hania Aamir drama scene",
+    "Hania Aamir behind the scenes",
+    "Hania Aamir press conference",
+    "Hania Aamir shorts"
+  ],
+  "fake_queries": [
+    "Hania Aamir deepfake",
+    "Hania Aamir AI video",
+    "Hania Aamir AI generated video",
+    "Hania Aamir face swap",
+    "Hania Aamir AI trend video",
+    "ہانیہ عامر اے آئی ویڈیو"
+  ],
+  "reference_videos": [],
+  "consent": {
+    "simulated": true,
+    "note": "Public figure simulated as an onboarded actor for the FYP demo. Reference media is hand-picked from public appearances; nothing is redistributed."
+  },
+  "_how_to_add_references": "Put 5-10 clear, front-facing photos in references/images/ and/or add {\"url\": \"https://www.youtube.com/watch?v=...\", \"start\": 10, \"end\": 40} entries (segments where ONLY this actor is on screen) to reference_videos, then run: python -m capture.cli enroll hania-aamir"
+}

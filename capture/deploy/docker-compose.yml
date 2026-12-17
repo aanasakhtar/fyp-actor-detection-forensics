@@ -1,0 +1,50 @@
+# Server deployment:  cd capture/deploy && cp .env.example .env && docker compose up -d --build
+#   API + monitor page  http://<server>:8000      Swagger  http://<server>:8000/docs
+services:
+  db:
+    image: postgres:16
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: capture
+      POSTGRES_USER: capture
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes: [pgdata:/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U capture -d capture"]
+      interval: 5s
+      retries: 10
+    # ports: ["5432:5432"]       # uncomment to let Anas/Haris read the DB directly (use a read-only role)
+
+  api:
+    build: {context: ../.., dockerfile: capture/deploy/Dockerfile}
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://capture:${POSTGRES_PASSWORD:-change-me}@db:5432/capture
+    ports: ["8000:8000"]
+    volumes:
+      - media:/data
+      - models:/root/.insightface
+      - ../actors:/app/capture/actors        # actor seeds + reference photos (edit on the host)
+      - ./gdrive_token.json:/app/gdrive_token.json
+    depends_on: {db: {condition: service_healthy}}
+
+  scheduler:
+    build: {context: ../.., dockerfile: capture/deploy/Dockerfile}
+    restart: unless-stopped                  # crash -> restarted; missed day -> caught up on start
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://capture:${POSTGRES_PASSWORD:-change-me}@db:5432/capture
+    command: ["python", "-m", "capture.cli", "scheduler"]
+    volumes:
+      - media:/data
+      - models:/root/.insightface
+      - ../actors:/app/capture/actors
+      - ./cookies.txt:/app/cookies.txt:ro    # optional, see .env.example (create an empty file if unused)
+      - ./gdrive_token.json:/app/gdrive_token.json   # optional, CAPTURE_STORAGE=gdrive (create an empty file if unused)
+    depends_on: {db: {condition: service_healthy}}
+
+volumes:
+  pgdata:
+  media:
+  models:

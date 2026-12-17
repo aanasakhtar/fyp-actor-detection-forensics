@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Capture pipeline monitor</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+ body{font-family:system-ui,Segoe UI,Arial,sans-serif;margin:0;background:#f6f7f9;color:#1d2330}
+ header{background:#1d2330;color:#fff;padding:14px 24px;display:flex;gap:16px;align-items:center}
+ header h1{font-size:18px;margin:0;font-weight:600} main{padding:20px 24px}
+ .actors{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:18px}
+ .actor{background:#fff;border:1px solid #dde1e7;border-radius:10px;padding:12px;width:250px;cursor:pointer}
+ .actor.sel{border-color:#3563e9;box-shadow:0 0 0 2px #3563e933}
+ .actor img{width:56px;height:56px;border-radius:50%;object-fit:cover;float:left;margin-right:10px;background:#ddd}
+ .actor b{display:block} .muted{color:#667085;font-size:12px}
+ button{background:#3563e9;color:#fff;border:0;border-radius:6px;padding:6px 10px;cursor:pointer;font-size:13px}
+ button.sec{background:#e4e7ec;color:#1d2330}
+ table{width:100%;border-collapse:collapse;background:#fff;border:1px solid #dde1e7;border-radius:10px;overflow:hidden;font-size:13px}
+ th,td{padding:8px 10px;border-bottom:1px solid #eef0f3;text-align:left;vertical-align:top} th{background:#f0f2f5}
+ .pill{display:inline-block;padding:2px 8px;border-radius:10px;font-size:12px;font-weight:600}
+ .real{background:#dcfae6;color:#067647}.fake{background:#fee4e2;color:#b42318}.unknown,.uncertain{background:#eaecf0;color:#344054}
+ .confirmed{background:#d1e9ff;color:#175cd3}.new{background:#3563e9;color:#fff}.not_present,.no_face{background:#fef0c7;color:#93370d}
+ img.ev{height:54px;border-radius:4px;margin-right:4px} #job{margin-left:auto;font-size:13px}
+ .filters{margin:8px 0 12px;display:flex;gap:8px;align-items:center}
+</style></head><body>
+<header><h1>Actor capture pipeline &middot; YouTube</h1><span id="lastrun" class="muted" style="color:#c7cbd3"></span><span id="job"></span></header>
+<main>
+ <div class="actors" id="actors"></div>
+ <div class="filters">
+  <button onclick="capture()">Run capture for selected actor</button>
+  <button class="sec" onclick="enroll()">Re-enroll references</button>
+  <button class="sec" onclick="runAll()">Run daily crawl now (all actors)</button>
+  <label class="muted"><input type="checkbox" id="f-new" onchange="loadVideos()"> new since last run</label>
+  <select id="f-label" onchange="loadVideos()"><option value="">all labels</option><option>real</option><option>fake</option><option>unknown</option></select>
+  <select id="f-status" onchange="loadVideos()"><option value="">all statuses</option><option>actor_confirmed</option><option>analysed</option><option>actor_uncertain</option><option>actor_not_present</option><option>filtered_out</option><option>download_failed</option><option>media_unavailable</option><option>split_screen</option></select>
+  <a href="/api/dataset/export?format=csv" class="muted">export CSV</a> &middot; <a href="/docs" class="muted">API docs</a>
+ </div>
+ <table><thead><tr><th>#</th><th>Video</th><th>Label (final)</th><th>Actor in video?</th><th>AI verdict</th><th>Evidence</th><th>Status</th></tr></thead><tbody id="rows"></tbody></table>
+</main>
+<script>
+let sel=null;
+const esc=s=>String(s??'').replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+async function j(u,o){const r=await fetch(u,o);if(!r.ok)throw new Error(await r.text());return r.json()}
+async function loadActors(){
+ const a=await j('/api/actors'); if(!sel&&a.length)sel=a[0].id;
+ document.getElementById('actors').innerHTML=a.map(x=>`<div class="actor ${x.id==sel?'sel':''}" onclick="sel='${x.id}';loadActors();loadVideos()">
+  <img src="${x.photo_url}" onerror="this.style.visibility='hidden'"><b>${esc(x.name)}</b>
+  <span class="muted">${x.enrolled?'references enrolled ('+x.reference_count+')':'not enrolled'}</span><br>
+  <span class="muted">${x.stats.total||0} videos &middot; real ${x.stats.by_label?.real||0} &middot; fake ${x.stats.by_label?.fake||0}</span></div>`).join('');
+}
+async function loadVideos(){
+ if(!sel)return; const p=new URLSearchParams({label:document.getElementById('f-label').value,status:document.getElementById('f-status').value,new:document.getElementById('f-new').checked?'true':''});
+ [...p.keys()].forEach(k=>!p.get(k)&&p.delete(k));
+ const v=await j(`/api/actors/${sel}/videos?`+p);
+ document.getElementById('rows').innerHTML=v.map(x=>`<tr><td>${x.id}</td>
+  <td>${x.is_new?'<span class="pill new">NEW</span> ':''}<a href="${esc(x.url)}" target="_blank">${esc(x.title)}</a><div class="muted">${esc(x.channel)} &middot; ${x.duration?Math.round(x.duration)+'s':''} &middot; ${esc(x.track||'')}: ${esc(x.query)} &middot; first seen ${esc((x.discovered_at||'').slice(0,10))}</div></td>
+  <td><span class="pill ${x.label}">${x.label}</span><div class="muted">${esc(x.label_source)}</div><div class="muted">${Object.entries(x.labels||{}).map(([k,v])=>k+': '+v.label).join(' &middot; ')}</div></td>
+  <td>${x.face_decision?`<span class="pill ${x.face_decision}">${x.face_decision}</span><div class="muted">max sim ${x.face_max_similarity??'-'} &middot; ${x.face_frames_matched??0}/${x.face_frames_sampled??0} frames</div>`:'-'}</td>
+  <td>${x.analysis?`<span class="pill ${x.analysis.verdict}">${x.analysis.verdict}</span><div class="muted">${x.analysis.fake_score??''} ${esc(x.analysis.stage)}</div>`:'<span class="muted">-</span>'}</td>
+  <td>${x.evidence_urls.slice(0,3).map(u=>`<img class="ev" src="${u}">`).join('')}${x.file_url?`<br><a href="${x.file_url}" target="_blank" class="muted">play file</a>`:''}</td>
+  <td>${esc(x.status)}<div class="muted">${esc(x.status_reason)}</div></td></tr>`).join('');
+}
+async function watch(id){const el=document.getElementById('job');
+ const t=setInterval(async()=>{const x=await j('/api/jobs/'+id);el.textContent=`job ${id}: ${x.status}`;
+  if(x.status=='done'||x.status=='failed'){clearInterval(t);if(x.error)el.textContent+=' - '+x.error;loadActors();loadVideos()}},2000)}
+async function capture(){const r=await j(`/api/actors/${sel}/capture`,{method:'POST',headers:{'Content-Type':'application/json'},body:'{}'});watch(r.job_id)}
+async function runAll(){try{const r=await j('/api/runs',{method:'POST'});watch(r.job_id)}catch(e){alert(e.message)}}
+async function lastRun(){try{const r=await j('/api/runs/latest');document.getElementById('lastrun').textContent=`last run #${r.id} ${r.status} ${(r.finished_at||'').replace('T',' ').slice(0,16)} UTC`}catch(e){}}
+lastRun();
+async function enroll(){const r=await j(`/api/actors/${sel}/enroll`,{method:'POST'});watch(r.job_id)}
+loadActors().then(loadVideos);
+</script></body></html>

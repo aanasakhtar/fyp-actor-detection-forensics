@@ -1,0 +1,83 @@
+{
+  "id": "mahira-khan",
+  "name": "Mahira Khan",
+  "aliases": [
+    "Mahira",
+    "ماہرہ خان"
+  ],
+  "bio": "Pakistani actress (Humsafar, Bin Roye, The Legend of Maula Jatt, Raees).",
+  "keywords": [
+    "Humsafar",
+    "Bin Roye",
+    "Maula Jatt",
+    "Raees",
+    "Razia",
+    "Neelofar"
+  ],
+  "official_channels": [],
+  "trusted_channels": [
+    {
+      "name": "HUM TV"
+    },
+    {
+      "name": "ARY Digital HD"
+    },
+    {
+      "name": "Har Pal Geo"
+    },
+    {
+      "name": "Geo Entertainment"
+    },
+    {
+      "name": "Green TV Entertainment"
+    },
+    {
+      "name": "Express TV"
+    },
+    {
+      "name": "Hum Network"
+    },
+    {
+      "name": "ARY Digital"
+    },
+    {
+      "name": "Something Haute"
+    },
+    {
+      "name": "FHM Pakistan"
+    },
+    {
+      "name": "Mashion"
+    },
+    {
+      "name": "Netflix India"
+    },
+    {
+      "name": "ZEE5"
+    },
+    {
+      "name": "Zindagi"
+    }
+  ],
+  "real_queries": [
+    "Mahira Khan interview",
+    "Mahira Khan drama scene",
+    "Mahira Khan behind the scenes",
+    "Mahira Khan press conference",
+    "Mahira Khan shorts"
+  ],
+  "fake_queries": [
+    "Mahira Khan deepfake",
+    "Mahira Khan AI video",
+    "Mahira Khan AI generated video",
+    "Mahira Khan face swap",
+    "Mahira Khan AI trend video",
+    "ماہرہ خان اے آئی ویڈیو"
+  ],
+  "reference_videos": [],
+  "consent": {
+    "simulated": true,
+    "note": "Public figure simulated as an onboarded actor for the FYP demo. Reference media is hand-picked from public appearances; nothing is redistributed."
+  },
+  "_how_to_add_references": "Put 5-10 clear, front-facing photos in references/images/ and/or add {\"url\": \"https://www.youtube.com/watch?v=...\", \"start\": 10, \"end\": 40} entries (segments where ONLY this actor is on screen) to reference_videos, then run: python -m capture.cli enroll mahira-khan"
+}
