@@ -18,9 +18,15 @@ const initials = (name) => name.replace(/^Sample Actor:\s*/, "").split(/\s+/).ma
 // connects to (its address is kept in this browser only), or the in-browser stand-in in demo-backend.js,
 // which holds fictional sample data and never produces a model output.
 const CONFIG = window.FYP_CONFIG || {};
+// Browser storage can be missing or refused (private windows, sandboxed frames); the app still works without it.
+const store = {
+  get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* not saved */ } },
+  remove: (k) => { try { localStorage.removeItem(k); } catch (e) { /* nothing to remove */ } },
+};
 const SERVER_KEY = "fyp-analysis-server";
 const STATIC_SITE = !!CONFIG.staticSite;
-const SERVER = STATIC_SITE ? (localStorage.getItem(SERVER_KEY) || "") : "";
+const SERVER = STATIC_SITE ? (store.get(SERVER_KEY) || "") : "";
 const API_MODE = !STATIC_SITE ? "same-origin" : SERVER ? "remote" : "static-demo";
 
 // Media links from a remote server are relative to it (/media/..., /api/videos/1/media).
@@ -60,9 +66,11 @@ function siteBanner() {
          <button class="small primary" id="srv-connect">Connect a local server</button><button class="small" id="srv-reset">Reset demo data</button>
          <span id="srv-msg" class="small"></span></div>`;
   document.querySelector(".topbar").after(el);
-  document.getElementById("srv-disconnect")?.addEventListener("click", () => { localStorage.removeItem(SERVER_KEY); location.reload(); });
-  document.getElementById("srv-reset")?.addEventListener("click", async () => {
-    if (confirm("Clear the cases, requests and profiles saved in this browser and restore the sample data?")) { await window.DemoBackend.reset(); location.reload(); }
+  document.getElementById("srv-disconnect")?.addEventListener("click", () => { store.remove(SERVER_KEY); location.reload(); });
+  document.getElementById("srv-reset")?.addEventListener("click", async (e) => {
+    // Two clicks instead of confirm(), which sandboxed frames refuse.
+    if (!e.target.dataset.armed) { e.target.dataset.armed = "1"; e.target.textContent = "Click again to clear saved cases and requests"; return; }
+    await window.DemoBackend.reset(); location.reload();
   });
   document.getElementById("srv-connect")?.addEventListener("click", async () => {
     const msg = document.getElementById("srv-msg");
@@ -72,7 +80,7 @@ function siteBanner() {
     try {
       const r = await fetch(url + "/api/system/models");
       if (!r.ok || !(await r.json()).components) throw new Error();
-      localStorage.setItem(SERVER_KEY, url); location.reload();
+      store.set(SERVER_KEY, url); location.reload();
     } catch (e) {
       msg.innerHTML = `Could not reach <code>${esc(url)}</code>. Start the prototype with <code>FYP_CORS_ORIGINS=${esc(location.origin)} ./prototype/run.sh</code> and allow local network access if the browser asks.`;
     }
@@ -455,7 +463,7 @@ function reviewPanel(j) {
     <div class="tabs" id="review-tabs">
       ${["follow_up", "no_action", "escalated", "unreviewed"].map((s) => `<button class="${j.review_status === s ? "active" : ""}" data-s="${s}">${LABELS.review[s][0]}</button>`).join("")}
     </div>
-    <input id="reviewer" type="text" placeholder="Reviewer name" value="${esc(localStorage.getItem("reviewer") || "")}">
+    <input id="reviewer" type="text" placeholder="Reviewer name" value="${esc(store.get("reviewer") || "")}">
     <textarea id="review-note" placeholder="Note: what you checked and why" style="margin-top:8px"></textarea>
     <button class="primary" style="margin-top:8px" onclick="saveReview(${j.id})">Save decision</button>
     <span id="review-msg" class="small muted"></span>
@@ -471,7 +479,7 @@ window.saveReview = async (id) => {
   const active = document.querySelector("#review-tabs button.active");
   if (!active) { document.getElementById("review-msg").textContent = "Choose a decision first."; return; }
   const reviewer = document.getElementById("reviewer").value;
-  localStorage.setItem("reviewer", reviewer);
+  store.set("reviewer", reviewer);
   const j = await postJSON(`/api/jobs/${id}/review`, { review_status: active.dataset.s, reviewer, note: document.getElementById("review-note").value });
   renderJob(j);
 };

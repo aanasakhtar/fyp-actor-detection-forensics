@@ -23,7 +23,7 @@
   class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
   const now = () => Date.now() / 1000;
   const clone = (x) => JSON.parse(JSON.stringify(x));
-  const save = () => localStorage.setItem(KEY, JSON.stringify(state));
+  const save = () => { try { localStorage.setItem(KEY, JSON.stringify(state)); } catch (e) { /* kept for this visit only */ } };
 
   async function load() {
     if (state) return;
