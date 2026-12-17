@@ -433,3 +433,55 @@ def test_skyra_failure_marks_stage2_failed_and_keeps_stage1(tmp_path, monkeypatc
     assert res_nf["stage2_video_result"]["state"] == "failed"
     assert res_nf["stage2_video_result"]["triggered_by"] == "no_face"
     assert res_nf["outcome"]["alteration"] != "possible_alteration"
+
+
+# ---------------------------------------------------------------- GitHub Pages build and cross-origin access
+def test_static_site_build_has_no_model_output(tmp_path):
+    import subprocess
+    out = tmp_path / "site"
+    subprocess.run([sys.executable, str(ROOT / "prototype/scripts/build_static_site.py"), "--out", str(out)],
+                   check=True, cwd=tmp_path)
+    for name in ("index.html", "app.js", "styles.css", "demo-backend.js", "config.js", "demo-data.json", ".nojekyll"):
+        assert (out / name).exists(), name
+    assert "staticSite: true" in (out / "config.js").read_text()
+    data = json.loads((out / "demo-data.json").read_text())
+    assert data["actors"] and all(a["is_sample"] for a in data["actors"])
+    assert {c["state"] for c in data["models"]["components"].values()} == {"unavailable"}
+    assert [s["key"] for s in data["stages"]][:3] == ["read", "detect", "identity"]
+    assert str(ROOT) not in (out / "demo-data.json").read_text()
+    # Only the front-end files: no videos, face images or evidence.
+    assert {p.suffix for p in out.iterdir()} <= {".html", ".js", ".css", ".json", ""}
+
+
+def _client_with_env(tmp_path, monkeypatch, **env):
+    monkeypatch.setenv("FYP_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("FYP_INGEST_ROOTS", str(tmp_path / "incoming"))
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    for m in [m for m in sys.modules if m.startswith("prototype")]:
+        del sys.modules[m]
+    from prototype.backend import models
+    monkeypatch.setattr(models.ModelRegistry, "ensure", lambda self, key: self.status[key])
+    from fastapi.testclient import TestClient
+    from prototype.backend.app import app
+    from prototype.backend.worker import worker
+    monkeypatch.setattr(worker, "start", lambda: None)
+    return TestClient(app)
+
+
+def test_cross_origin_closed_by_default(tmp_path, monkeypatch):
+    monkeypatch.delenv("FYP_CORS_ORIGINS", raising=False)
+    with _client_with_env(tmp_path, monkeypatch) as c:
+        r = c.get("/api/actors", headers={"Origin": "https://example.github.io"})
+        assert r.status_code == 200 and "access-control-allow-origin" not in r.headers
+
+
+def test_cross_origin_allowed_for_configured_pages_origin(tmp_path, monkeypatch):
+    with _client_with_env(tmp_path, monkeypatch, FYP_CORS_ORIGINS="https://example.github.io/") as c:
+        pre = c.options("/api/videos", headers={"Origin": "https://example.github.io", "Access-Control-Request-Method": "POST",
+                                                 "Access-Control-Request-Private-Network": "true"})
+        assert pre.status_code == 200
+        assert pre.headers["access-control-allow-origin"] == "https://example.github.io"
+        assert pre.headers.get("access-control-allow-private-network") == "true"
+        other = c.get("/api/actors", headers={"Origin": "https://other.example"})
+        assert "access-control-allow-origin" not in other.headers

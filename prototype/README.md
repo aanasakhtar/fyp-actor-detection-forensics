@@ -77,6 +77,43 @@ Demo flow:
 The three seeded profiles are fictional samples with licence terms but **no reference photos**. Identity matching
 needs real, approved photos of a consenting person, so add them yourself.
 
+## GitHub Pages copy
+
+`.github/workflows/pages.yml` publishes a static copy of the front end to
+<https://aanasakhtar.github.io/fyp-actor-detection-forensics/> on every push to `main` that touches the prototype
+or `configs/`. GitHub Pages only serves files, so that copy **cannot run SCRFD, ArcFace or GenD**:
+
+* Without a server it runs as a **static demo**. The fictional sample profiles, licence terms, thresholds and model
+  descriptions come from `demo-data.json`, which `prototype/scripts/build_static_site.py` generates from the backend
+  code (`db._seed`, `settings`, `analysis.STAGES`, the model registry). Every model shows as unavailable, and a
+  submitted video becomes a case whose stages are all *unavailable* with no findings. Reference photos cannot be
+  enrolled. Profiles, requests, terms and review decisions are saved in the visitor's browser (`localStorage`) only;
+  the video file itself is never read or uploaded.
+* **Connect a local server** (banner at the top) points the page at a prototype running on your own machine, so
+  the real pipeline runs there and its results show on the Pages site. Start the server with the Pages origin allowed:
+
+  ```bash
+  FYP_CORS_ORIGINS=https://aanasakhtar.github.io ./prototype/run.sh
+  ```
+
+  then enter `http://127.0.0.1:8000` and press **Connect**. Uploaded videos and photos go only to that server. Chrome,
+  Edge and Firefox allow an https page to call `http://127.0.0.1`; Chrome may ask to allow local network access.
+  Safari blocks it, so use `http://127.0.0.1:8000` directly there. **Disconnect** returns to the static demo.
+
+One-time setup (repository admin): **Settings → Pages → Build and deployment → Source: GitHub Actions**. Then run
+*Actions → Deploy prototype to GitHub Pages → Run workflow*, or push to `main`.
+
+Build and preview locally:
+
+```bash
+pip install numpy pyyaml
+python prototype/scripts/build_static_site.py --out _site
+python -m http.server -d _site 8080     # open http://127.0.0.1:8080
+```
+
+The published site contains only the front-end files and `demo-data.json`: no videos, face images, reference
+photos, evidence frames or model outputs.
+
 ## Required software and model files
 
 | Component | Used for | Software | Model files (loaded / downloaded on first run) |
@@ -113,6 +150,7 @@ Licences: the InsightFace `buffalo_l` weights are for non-commercial research us
 | `FYP_SKYRA_MAX_TOKENS` | `512` | Max generation tokens for `Skyra-RL` reasoning + verdict |
 | `FYP_MAX_FRAMES` | `32` (from `configs/dataset.yaml`) | Max sampled frames per video (2 fps up to this cap) |
 | `FYP_MAX_UPLOAD_MB` | `500` | Upload size limit |
+| `FYP_CORS_ORIGINS` | unset | Comma-separated browser origins allowed to call this server from another site, e.g. `https://aanasakhtar.github.io` for the GitHub Pages copy. Unset means same origin only |
 | `HF_TOKEN` | unset | Only needed for gated Hugging Face models |
 
 ## How a video is analysed (6 Stages)
@@ -155,6 +193,8 @@ The repository notebook wrappers fall back quietly when a model is missing (`SCR
 
 * **Core pipeline tests**: `python -m pytest tests -q`
 * **Prototype tests**: `python -m pytest prototype/tests -q` (models mocked) and a syntax check of `app.js`
+
+`.github/workflows/pages.yml` builds and deploys the static GitHub Pages copy (see above).
 * **Scraper tests**: `scraper/` tests against PostgreSQL 16 (Apify and downloads mocked)
 
 The **real-model smoke test** (`prototype/tests/test_model_smoke.py`) is skipped by default and can be triggered manually from GitHub Actions (*Tests → Run workflow → model smoke*).

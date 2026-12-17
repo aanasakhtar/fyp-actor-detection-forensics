@@ -37,6 +37,10 @@ ALLOWED_VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 ALLOWED_IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 MAX_UPLOAD_MB = int(os.environ.get("FYP_MAX_UPLOAD_MB", "500"))
 
+# Browser origins allowed to call this server from another site, e.g. the GitHub Pages copy
+# of the front end: FYP_CORS_ORIGINS=https://<owner>.github.io  (comma-separated). Empty = same origin only.
+CORS_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("FYP_CORS_ORIGINS", "").split(",") if o.strip()]
+
 
 def _load_yaml(name: str) -> dict:
     path = CONFIG_DIR / name

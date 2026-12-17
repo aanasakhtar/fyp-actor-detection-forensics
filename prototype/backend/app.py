@@ -40,6 +40,28 @@ async def lifespan(_app):
 
 app = FastAPI(title="Likeness Monitoring Prototype", version="0.1.0", lifespan=lifespan)
 
+if settings.CORS_ORIGINS:
+    # Lets the static front end (GitHub Pages) use this server when the visitor connects it.
+    # Only the origins listed in FYP_CORS_ORIGINS are allowed; nothing is opened by default.
+    import inspect
+
+    from fastapi.middleware.cors import CORSMiddleware
+
+    # Chrome asks before a public https page calls a server on 127.0.0.1 (Private Network Access).
+    # Newer Starlette answers that itself when allow_private_network=True; older versions need the header added.
+    _native_pna = "allow_private_network" in inspect.signature(CORSMiddleware.__init__).parameters
+    app.add_middleware(CORSMiddleware, allow_origins=settings.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"],
+                       **({"allow_private_network": True} if _native_pna else {}))
+
+    if not _native_pna:
+        @app.middleware("http")
+        async def _private_network_access(request, call_next):
+            response = await call_next(request)
+            if (request.method == "OPTIONS" and request.headers.get("access-control-request-private-network") == "true"
+                    and request.headers.get("origin", "").rstrip("/") in settings.CORS_ORIGINS):
+                response.headers["Access-Control-Allow-Private-Network"] = "true"
+            return response
+
 
 # ---------------------------------------------------------------- helpers
 def _actor_or_404(actor_id: int) -> Dict[str, Any]:

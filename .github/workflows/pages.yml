@@ -1,0 +1,63 @@
+name: Deploy prototype to GitHub Pages
+
+# Publishes a static copy of prototype/frontend to GitHub Pages.
+# Pages can only serve files, so the published copy cannot run SCRFD, ArcFace or GenD:
+# it shows every analysis stage as unavailable, keeps the fictional sample data in the
+# visitor's browser, and can connect to a locally running analysis server
+# (see "GitHub Pages copy" in prototype/README.md).
+#
+# One-time setup by a repository admin: Settings -> Pages -> Build and deployment ->
+# Source: "GitHub Actions". Until then the deploy job fails at "Configure Pages".
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "prototype/frontend/**"
+      - "prototype/backend/**"
+      - "prototype/scripts/build_static_site.py"
+      - "configs/**"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build dependencies
+        # Only what settings.py and the model registry descriptions need; no model is loaded.
+        run: pip install numpy pyyaml
+      - name: Build static site
+        run: python prototype/scripts/build_static_site.py --out _site
+      - name: Check JavaScript syntax
+        run: |
+          node --check _site/app.js
+          node --check _site/demo-backend.js
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

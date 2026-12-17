@@ -12,11 +12,79 @@ const fmtTime = (s) => { if (s === null || s === undefined) return "–"; const 
 const fmtDate = (t) => (t ? new Date(t * 1000).toLocaleString() : "–");
 const initials = (name) => name.replace(/^Sample Actor:\s*/, "").split(/\s+/).map((w) => w[0]).slice(0, 2).join("").toUpperCase();
 
+// ------------------------------------------------------------------ where the API lives
+// Served by the FastAPI app (prototype/run.sh): same origin, as before.
+// Static GitHub Pages build (config.js sets staticSite): either a local analysis server the visitor
+// connects to (its address is kept in this browser only), or the in-browser stand-in in demo-backend.js,
+// which holds fictional sample data and never produces a model output.
+const CONFIG = window.FYP_CONFIG || {};
+// Browser storage can be missing or refused (private windows, sandboxed frames); the app still works without it.
+const store = {
+  get: (k) => { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set: (k, v) => { try { localStorage.setItem(k, v); } catch (e) { /* not saved */ } },
+  remove: (k) => { try { localStorage.removeItem(k); } catch (e) { /* nothing to remove */ } },
+};
+const SERVER_KEY = "fyp-analysis-server";
+const STATIC_SITE = !!CONFIG.staticSite;
+const SERVER = STATIC_SITE ? (store.get(SERVER_KEY) || "") : "";
+const API_MODE = !STATIC_SITE ? "same-origin" : SERVER ? "remote" : "static-demo";
+
+// Media links from a remote server are relative to it (/media/..., /api/videos/1/media).
+function absolutize(x) {
+  if (Array.isArray(x)) return x.map(absolutize);
+  if (x && typeof x === "object") {
+    for (const [k, v] of Object.entries(x)) {
+      x[k] = (k === "url" || k.endsWith("_url")) && typeof v === "string" && v.startsWith("/") ? SERVER + v : absolutize(v);
+    }
+  }
+  return x;
+}
+
 async function api(path, opts = {}) {
-  const res = await fetch(path, opts);
+  if (API_MODE === "static-demo") return window.DemoBackend.handle(path, opts);
+  let res;
+  try { res = await fetch(API_MODE === "remote" ? SERVER + path : path, opts); }
+  catch (e) {
+    if (API_MODE === "remote") throw new Error(`Could not reach the analysis server at ${SERVER}. Check that it is running and was started with FYP_CORS_ORIGINS set to this site's address (see the README).`);
+    throw e;
+  }
   const body = res.headers.get("content-type")?.includes("json") ? await res.json() : await res.text();
   if (!res.ok) throw new Error(body?.detail ? (typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail)) : res.statusText);
-  return body;
+  return API_MODE === "remote" ? absolutize(body) : body;
+}
+
+function siteBanner() {
+  if (!STATIC_SITE) return;
+  const el = document.createElement("div");
+  el.className = "site-banner";
+  el.innerHTML = API_MODE === "remote"
+    ? `<div><strong>Connected to the analysis server at <code>${esc(SERVER)}</code>.</strong> Videos and photos you submit go to that server only.</div>
+       <div class="row tight"><button class="small" id="srv-disconnect">Disconnect</button></div>`
+    : `<div><strong>Static demo.</strong> This copy runs on GitHub Pages, where the detection models cannot run, so every analysis stage shows as unavailable and no findings are produced.
+         Profiles, marketplace terms, requests and reviews are fictional samples saved in this browser only.</div>
+       <div class="row tight"><input id="srv-url" type="url" value="http://127.0.0.1:8000" aria-label="Analysis server address">
+         <button class="small primary" id="srv-connect">Connect a local server</button><button class="small" id="srv-reset">Reset demo data</button>
+         <span id="srv-msg" class="small"></span></div>`;
+  document.querySelector(".topbar").after(el);
+  document.getElementById("srv-disconnect")?.addEventListener("click", () => { store.remove(SERVER_KEY); location.reload(); });
+  document.getElementById("srv-reset")?.addEventListener("click", async (e) => {
+    // Two clicks instead of confirm(), which sandboxed frames refuse.
+    if (!e.target.dataset.armed) { e.target.dataset.armed = "1"; e.target.textContent = "Click again to clear saved cases and requests"; return; }
+    await window.DemoBackend.reset(); location.reload();
+  });
+  document.getElementById("srv-connect")?.addEventListener("click", async () => {
+    const msg = document.getElementById("srv-msg");
+    const url = document.getElementById("srv-url").value.trim().replace(/\/+$/, "");
+    if (!/^https?:\/\/[^/]+$/.test(url)) { msg.textContent = "Enter an address like http://127.0.0.1:8000"; return; }
+    msg.textContent = "Checking…";
+    try {
+      const r = await fetch(url + "/api/system/models");
+      if (!r.ok || !(await r.json()).components) throw new Error();
+      store.set(SERVER_KEY, url); location.reload();
+    } catch (e) {
+      msg.innerHTML = `Could not reach <code>${esc(url)}</code>. Start the prototype with <code>FYP_CORS_ORIGINS=${esc(location.origin)} ./prototype/run.sh</code> and allow local network access if the browser asks.`;
+    }
+  });
 }
 const postJSON = (path, data) => api(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(data) });
 
@@ -73,6 +141,7 @@ async function refreshModelPill() {
     const idle = Object.values(c).filter((x) => x.state === "not_loaded" || x.state === "loading").length;
     const pill = document.getElementById("model-pill");
     pill.textContent = `Models: ${n} ready${idle ? `, ${idle} load on first use` : ""}${bad ? `, ${bad} unavailable` : ""}`;
+    if (API_MODE === "static-demo") pill.textContent = `Models: ${bad} unavailable on this static site`;
     pill.style.background = bad ? "#5a2320" : "#26304a";
     pill.onclick = () => (location.hash = "#/system");
   } catch (e) { /* server not up yet */ }
@@ -394,7 +463,7 @@ function reviewPanel(j) {
     <div class="tabs" id="review-tabs">
       ${["follow_up", "no_action", "escalated", "unreviewed"].map((s) => `<button class="${j.review_status === s ? "active" : ""}" data-s="${s}">${LABELS.review[s][0]}</button>`).join("")}
     </div>
-    <input id="reviewer" type="text" placeholder="Reviewer name" value="${esc(localStorage.getItem("reviewer") || "")}">
+    <input id="reviewer" type="text" placeholder="Reviewer name" value="${esc(store.get("reviewer") || "")}">
     <textarea id="review-note" placeholder="Note: what you checked and why" style="margin-top:8px"></textarea>
     <button class="primary" style="margin-top:8px" onclick="saveReview(${j.id})">Save decision</button>
     <span id="review-msg" class="small muted"></span>
@@ -410,7 +479,7 @@ window.saveReview = async (id) => {
   const active = document.querySelector("#review-tabs button.active");
   if (!active) { document.getElementById("review-msg").textContent = "Choose a decision first."; return; }
   const reviewer = document.getElementById("reviewer").value;
-  localStorage.setItem("reviewer", reviewer);
+  store.set("reviewer", reviewer);
   const j = await postJSON(`/api/jobs/${id}/review`, { review_status: active.dataset.s, reviewer, note: document.getElementById("review-note").value });
   renderJob(j);
 };
@@ -666,5 +735,6 @@ async function viewSystem() {
 }
 window.loadModel = async (k, retry = false) => { await api(`/api/system/models/${k}/load${retry ? "?retry=true" : ""}`, { method: "POST" }); setTimeout(viewSystem, 500); };
 
+siteBanner();
 refreshModelPill();
 route();
