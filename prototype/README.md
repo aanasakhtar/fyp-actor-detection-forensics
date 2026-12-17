@@ -131,6 +131,19 @@ limitations*, and no score is displayed for that stage.
 
 No benchmark or accuracy figures are claimed by this prototype.
 
+## Continuous integration
+
+`.github/workflows/tests.yml` runs on every pull request and push to `main`:
+
+* **Core pipeline tests**: `python -m pytest tests -q`
+* **Prototype tests**: `python -m pytest prototype/tests -q` (models are mocked) and a syntax check of `app.js`
+* **Scraper tests**: `scraper/` tests against a PostgreSQL 16 service; Apify and downloads are faked
+
+The **real-model smoke test** (`prototype/tests/test_model_smoke.py`) is skipped by default and shown as skipped.
+Run it from the Actions tab (*Tests → Run workflow → model smoke*): it downloads the InsightFace weights, optionally
+GenD CLIP (~3 GB), and analyses `video_storage/instagram_DgGRyMNRWUg.mp4`. Live platform search and accuracy
+benchmarks are not run in CI.
+
 ## Known limitations
 
 * The IoU tracker runs on 2 fps samples, so one person can be split into several tracks after a cut or fast motion.

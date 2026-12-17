@@ -1,0 +1,146 @@
+name: Tests
+
+# Runs every test suite in the repository:
+#   core      - python -m pytest tests -q            (src/pipeline unit tests)
+#   prototype - python -m pytest prototype/tests -q  (web prototype; models are mocked)
+#   scraper   - python -m pytest (in scraper/)       (collector + bridge; needs PostgreSQL; Apify and downloads are faked)
+#   model-smoke (manual only) - loads the real SCRFD + ArcFace weights and, if chosen, GenD,
+#                               and analyses a sample video from video_storage/.
+#
+# Not covered in CI: live platform search (needs network access to YouTube and a paid APIFY_TOKEN)
+# and accuracy benchmarks (need the datasets and GPUs; see docs/).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      model_smoke:
+        description: "Also run the real-model smoke test (downloads ~280 MB of InsightFace weights)"
+        type: boolean
+        default: false
+      model_smoke_gend:
+        description: "Include GenD CLIP in the smoke test (downloads ~3 GB from Hugging Face)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  PYTHON_VERSION: "3.11"
+  # CPU-only PyTorch wheels keep the install small; no GPU is available on hosted runners.
+  PIP_EXTRA_INDEX_URL: https://download.pytorch.org/whl/cpu
+
+jobs:
+  core:
+    name: Core pipeline tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt
+          pip install -e .
+      - name: Run tests
+        run: python -m pytest tests -q
+
+  prototype:
+    name: Prototype tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            prototype/requirements.txt
+      - name: Install dependencies
+        run: |
+          pip install -r requirements.txt -r prototype/requirements.txt
+      - name: Run tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}
+        run: python -m pytest prototype/tests -q -rs
+      - name: Check front-end JavaScript syntax
+        run: node --check prototype/frontend/app.js
+
+  scraper:
+    name: Scraper tests (PostgreSQL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: ci-password
+          POSTGRES_DB: talent_monitoring
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 10
+    defaults:
+      run:
+        working-directory: scraper
+    env:
+      PGHOST: localhost
+      PGPORT: "5432"
+      PGUSER: postgres
+      PGPASSWORD: ci-password
+      PGDATABASE: talent_monitoring
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: scraper/requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+      - name: Create tables
+        run: python -m database.create_tables
+      - name: Run tests
+        run: python -m pytest -q
+
+  model-smoke:
+    name: Real-model smoke test
+    if: github.event_name == 'workflow_dispatch' && inputs.model_smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      FYP_RUN_MODEL_SMOKE: "1"
+      FYP_SMOKE_GEND: ${{ inputs.model_smoke_gend && '1' || '0' }}
+      HF_HUB_DISABLE_XET: "1"
+      PYTHONPATH: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            prototype/requirements.txt
+      - name: Install dependencies
+        run: pip install -r requirements.txt -r prototype/requirements.txt
+      - name: Cache model weights
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.insightface/models
+            ~/.cache/huggingface
+          key: model-weights-${{ inputs.model_smoke_gend && 'gend' || 'insightface' }}-v1
+      - name: Run smoke test
+        run: python -m pytest prototype/tests/test_model_smoke.py -q -rs
