@@ -70,8 +70,9 @@ Demo flow:
 1. **Actors** → open a profile (or **Add actor**), record monitoring consent, upload 3 to 10 approved photos of
    that person (one face per photo). Each photo is run through SCRFD + ArcFace; a photo that does not resemble
    the actor's other references is rejected.
-2. **Monitoring** → choose the actor, choose a video, fill in the source link / title / publisher, tick the
-   permission box, **Submit**. The case page shows each stage as it runs.
+2. **Monitoring** → choose the actor, then either **Paste a link** (a YouTube or other platform page, or a direct
+   `.mp4` link) or **Upload a file** with its source link / title / publisher. Tick the permission box and
+   **Submit**. The case page shows each stage as it runs, starting with the download for a link.
 3. On the case page, review the evidence and the **Recorded permission terms** panel, then save a decision.
 
 The three seeded profiles are fictional samples with licence terms but **no reference photos**. Identity matching
@@ -133,6 +134,32 @@ inference runs offline. `HF_HUB_DISABLE_XET=1` makes `huggingface_hub` use plain
 
 Licences: the InsightFace `buffalo_l` weights are for non-commercial research use (see `docs/MODEL_AVAILABILITY.md`).
 
+### Paste-a-link downloads
+
+The **Paste a link** option on the Monitoring page makes the analysis server download the video, then run the
+same pipeline as an upload. The video is saved to `prototype/data/videos` first, because frames are sampled with
+random access and the case page plays the video next to its evidence frames.
+
+| Download method | Used for | Needs |
+|---|---|---|
+| **Direct file link** | A link that is itself a video file (`.mp4 .webm .mov .mkv .avi .m4v`, or a `video/*` response) | `requests` |
+| **yt-dlp** | A page on YouTube, Vimeo, Instagram, TikTok, X, Facebook and the [other sites yt-dlp supports](https://github.com/yt-dlp/yt-dlp/blob/master/supportedsites.md) | `pip install -U "yt-dlp[default]"` |
+| **Automatic** (default) | Direct for file links, yt-dlp for everything else | both |
+
+For YouTube, yt-dlp also needs a JavaScript runtime on `PATH` to solve YouTube's player challenges. Install
+[Deno](https://deno.com) (recommended; `winget install DenoLand.Deno` on Windows, `brew install deno` on macOS),
+or have Node.js 20+ or Bun installed; the server passes whichever it finds to yt-dlp. Install
+[ffmpeg](https://ffmpeg.org) too (`winget install Gyan.FFmpeg`, `brew install ffmpeg`): without it yt-dlp can only
+take a single-file format, which on YouTube is usually 360p. **Models and intake** shows what this machine has.
+
+YouTube changes often and yt-dlp follows it, so if YouTube links start failing, update first:
+`pip install -U "yt-dlp[default]"`. No cookies or account credentials are given to yt-dlp, so private,
+age-restricted or members-only videos fail with a clear message on the case page. Title, publisher, source ID,
+upload date, length and view count are filled in from the platform when the form leaves them empty.
+
+Only fetch videos you are permitted to process for this research. A failed download marks the case as failed with
+the reason, and no findings are shown. **Run again** retries the download.
+
 ## Settings (environment variables)
 
 | Variable | Default | Meaning |
@@ -149,7 +176,9 @@ Licences: the InsightFace `buffalo_l` weights are for non-commercial research us
 | `FYP_SKYRA_FRAMES` | `16` | Uniform frames sampled for `Skyra-RL` |
 | `FYP_SKYRA_MAX_TOKENS` | `1024` | Max generation tokens for `Skyra-RL` reasoning + verdict. At `512`, long multi-scene clips can end mid-reasoning with no `<answer>`, so Stage 2 reports a failure |
 | `FYP_MAX_FRAMES` | `32` (from `configs/dataset.yaml`) | Max sampled frames per video (2 fps up to this cap) |
-| `FYP_MAX_UPLOAD_MB` | `500` | Upload size limit |
+| `FYP_MAX_UPLOAD_MB` | `500` | Upload size limit, also applied to videos fetched from a link |
+| `FYP_LINK_MAX_DURATION_SEC` | `1200` | Longest video yt-dlp will fetch from a link (20 minutes) |
+| `FYP_LINK_ALLOW_PRIVATE` | `0` | `1` lets links point at `localhost` or the local network. Off by default, because the server fetches the link itself |
 | `FYP_CORS_ORIGINS` | unset | Comma-separated browser origins allowed to call this server from another site, e.g. `https://aanasakhtar.github.io` for the GitHub Pages copy. Unset means same origin only |
 | `HF_TOKEN` | unset | Only needed for gated Hugging Face models |
 
@@ -211,5 +240,8 @@ python -m collector.discover "actor name" -p youtube instagram facebook
 python -m collector.admin download --all
 python -m collector.send_to_analysis run --wait
 ```
+
+A scraper can also skip the download and hand over the link: `POST /api/ingest` with `media_url` in place of
+`media_path`, and the server fetches it with the same direct / yt-dlp downloader as the Paste a link option.
 
 See [docs/SCRAPER_ADAPTER.md](docs/SCRAPER_ADAPTER.md) for the full ingestion contract.

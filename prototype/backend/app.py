@@ -23,7 +23,8 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import db, settings
-from .ingest import CandidateVideo, IngestError, create_job, register_video, resolve_actor_ids, submit_candidate
+from .ingest import (CandidateVideo, IngestError, create_job, register_video, resolve_actor_ids, submit_candidate,
+                     submit_link)
 from .models import registry
 from .worker import worker
 
@@ -98,8 +99,8 @@ def _job_public(j: Dict[str, Any], full: bool = False) -> Dict[str, Any]:
     j["video"] = db.q1("SELECT * FROM videos WHERE id=?", (j["video_id"],))
     if j["video"]:
         j["video"]["extra"] = json.loads(j["video"]["extra"] or "{}")
-        j["video"].pop("stored_path", None)
-        j["video"]["media_url"] = f"/api/videos/{j['video_id']}/media"
+        fetched = bool(j["video"].pop("stored_path", None))
+        j["video"]["media_url"] = f"/api/videos/{j['video_id']}/media" if fetched else None
     j["actors"] = [db.q1("SELECT id, name FROM actors WHERE id=?", (a,)) for a in j["actor_ids"]]
     j["actors"] = [a for a in j["actors"] if a]
     if full:
@@ -121,7 +122,12 @@ def _job_public(j: Dict[str, Any], full: bool = False) -> Dict[str, Any]:
 def models_status():
     return {"components": registry.snapshot(), "thresholds": settings.THRESHOLDS,
             "threshold_sources": settings.THRESHOLD_SOURCES, "gend_backbone": settings.GEND_BACKBONE,
-            "ingest_roots": [str(p) for p in settings.INGEST_ROOTS]}
+            "ingest_roots": [str(p) for p in settings.INGEST_ROOTS], "link_fetch": fetch_tools_status()}
+
+
+def fetch_tools_status():
+    from .fetch import tools_status
+    return tools_status()
 
 
 @app.post("/api/system/models/{key}/load")
@@ -349,8 +355,34 @@ async def upload_video(file: UploadFile = File(...), actor_ids: str = Form(""), 
     return {"job_id": job_id, "video_id": vid, "status": "queued", "status_url": f"/api/jobs/{job_id}"}
 
 
+class LinkIn(BaseModel):
+    url: str
+    mode: str = Field("auto", pattern="^(auto|direct|ytdlp)$")
+    actor_ids: List[int] = []
+    title: Optional[str] = None
+    publisher: Optional[str] = None
+    source_id: Optional[str] = None
+    discovery_query: Optional[str] = None
+    permitted: bool = False
+
+
+@app.post("/api/videos/link")
+def submit_video_link(l: LinkIn):
+    """Paste-a-link intake: the server downloads the video (direct file link or yt-dlp), then analyses it."""
+    if not l.permitted:
+        raise HTTPException(400, "Confirm that you are permitted to download and analyse this video.")
+    try:
+        return submit_link(l.url, l.mode, l.actor_ids,
+                           {"title": l.title or None, "publisher": l.publisher or None, "source_id": l.source_id or None,
+                            "discovery_query": l.discovery_query or None, "adapter_name": f"paste-a-link ({l.mode})"})
+    except IngestError as e:
+        raise HTTPException(400, str(e))
+
+
 class IngestIn(BaseModel):
-    media_path: str
+    media_path: Optional[str] = None      # a local file under FYP_INGEST_ROOTS, or
+    media_url: Optional[str] = None       # a link the server fetches itself (direct file or yt-dlp)
+    fetch_mode: str = Field("auto", pattern="^(auto|direct|ytdlp)$")
     source_url: Optional[str] = None
     source_id: Optional[str] = None
     title: Optional[str] = None
@@ -365,8 +397,19 @@ class IngestIn(BaseModel):
 @app.post("/api/ingest")
 def ingest(c: IngestIn):
     """Scraper / adapter boundary. See prototype/docs/SCRAPER_ADAPTER.md."""
+    data = c.model_dump()
+    media_url, mode = data.pop("media_url"), data.pop("fetch_mode")
     try:
-        return submit_candidate(CandidateVideo(**c.model_dump()))
+        if data["media_path"] and media_url:
+            raise IngestError("Give either media_path or media_url, not both.")
+        if media_url:
+            data.pop("media_path")
+            ids = data.pop("actor_ids")
+            data["adapter_name"] = data["adapter_name"] or "adapter (link)"
+            return submit_link(media_url, mode, ids, data, origin="adapter")
+        if not data["media_path"]:
+            raise IngestError("media_path or media_url is required.")
+        return submit_candidate(CandidateVideo(**data))
     except IngestError as e:
         raise HTTPException(400, str(e))
 
@@ -374,7 +417,7 @@ def ingest(c: IngestIn):
 @app.get("/api/videos/{video_id}/media")
 def video_media(video_id: int):
     v = db.q1("SELECT stored_path FROM videos WHERE id=?", (video_id,))
-    if not v or not Path(v["stored_path"]).exists():
+    if not v or not v["stored_path"] or not Path(v["stored_path"]).is_file():
         raise HTTPException(404, "Video not found")
     return FileResponse(v["stored_path"])
 
@@ -403,7 +446,8 @@ def retry_job(job_id: int):
         raise HTTPException(404, "Job not found")
     if j["status"] in ("queued", "running"):
         raise HTTPException(409, "Job is already queued or running.")
-    new_id = create_job(j["video_id"], json.loads(j["actor_ids"]))
+    v = db.q1("SELECT stored_path FROM videos WHERE id=?", (j["video_id"],))
+    new_id = create_job(j["video_id"], json.loads(j["actor_ids"]), with_download=not (v and v["stored_path"]))
     worker.wake()
     return {"job_id": new_id}
 

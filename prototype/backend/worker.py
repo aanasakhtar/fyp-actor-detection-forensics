@@ -53,6 +53,11 @@ class Worker:
             db.update("jobs", job_id, {"stages": json.dumps(stages), "stage": key, "progress": float(progress)})
 
         try:
+            prior_stages = None
+            if not video["stored_path"]:
+                video, prior_stages = self._fetch(job_id, job, video)
+                if video is None:
+                    return
             actor_ids = json.loads(job["actor_ids"])
             actors = []
             for aid in actor_ids:
@@ -63,7 +68,7 @@ class Worker:
                             "AND status='enrolled' AND embedding IS NOT NULL", (aid,))
                 a["embeddings"] = [json.loads(r["embedding"]) for r in refs]
                 actors.append(a)
-            result = analyse_video(Path(video["stored_path"]), actors, job_id, on_update)
+            result = analyse_video(Path(video["stored_path"]), actors, job_id, on_update, prior_stages)
             limited = bool(result.get("limitations"))
             db.update("jobs", job_id, {"status": "completed_with_limitations" if limited else "completed",
                                        "result": db.dumps(result), "progress": 1.0, "finished_at": time.time()})
@@ -71,6 +76,60 @@ class Worker:
             db.update("jobs", job_id, {"status": "failed", "error": f"{type(e).__name__}: {e}",
                                        "result": db.dumps({"traceback": traceback.format_exc(limit=5)}),
                                        "finished_at": time.time()})
+
+    def _fetch(self, job_id: int, job: dict, video: dict):
+        """First stage of a link job: download the video. Returns (video row, stages) or (None, None) on failure."""
+        from .fetch import FetchError, fetch_video
+        from .ingest import DOWNLOAD_STAGE
+
+        stages = json.loads(job["stages"] or "{}")
+        if "download" not in stages:
+            stages = {DOWNLOAD_STAGE[0]: {"label": DOWNLOAD_STAGE[1], "state": "pending", "message": None}, **stages}
+        extra = json.loads(video["extra"] or "{}")
+        fetch = extra.get("fetch") or {}
+        url = fetch.get("url") or video["source_url"]
+        last = [0.0]
+
+        def progress(msg, frac):
+            now = time.time()
+            if now - last[0] < 0.5 and frac not in (None, 1.0):
+                return                      # keep database writes to about two a second
+            last[0] = now
+            stages["download"].update(state="running", message=msg)
+            db.update("jobs", job_id, {"stages": json.dumps(stages), "stage": "download",
+                                       "progress": 0.05 * (frac if frac is not None else 0.5)})
+
+        progress(f"Fetching {url}", None)
+        try:
+            path, meta = fetch_video(url, fetch.get("mode") or "auto", progress)
+        except Exception as e:
+            msg = str(e) if isinstance(e, FetchError) else f"{type(e).__name__}: {e}"
+            stages["download"].update(state="failed", message=msg)
+            for k, s in stages.items():
+                if k != "download":
+                    s.update(state="skipped", message="Not run: the video could not be fetched.")
+            fetch.update(state="failed", error=msg)
+            extra["fetch"] = fetch
+            db.update("videos", video["id"], {"extra": json.dumps(extra)})
+            db.update("jobs", job_id, {"status": "failed", "error": f"Could not fetch the video: {msg}",
+                                       "stages": json.dumps(stages), "stage": "download", "finished_at": time.time()})
+            return None, None
+
+        fetch.update(state="done", fetched_at=time.time(), **meta)
+        extra["fetch"] = fetch
+        upd = {"stored_path": str(path), "original_name": meta.get("original_name"), "extra": json.dumps(extra)}
+        # Keep what the submitter typed; fill only the blanks from the platform's metadata.
+        for col, key in (("title", "title"), ("publisher", "publisher"), ("source_id", "source_id")):
+            if not video[col] and meta.get(key):
+                upd[col] = meta[key]
+        db.update("videos", video["id"], upd)
+        b = meta.get("bytes") or 0
+        size = f"{b / 1e6:.1f} MB" if b >= 100_000 else f"{b / 1e3:.0f} KB" if b else "the video"
+        how = f"yt-dlp {meta.get('ytdlp_version')}" if meta.get("method") == "ytdlp" else "direct download"
+        stages["download"].update(state="done", message=f"Fetched {size} with {how}"
+                                  + (f" ({meta['resolution']})" if meta.get("resolution") else "") + ".")
+        db.update("jobs", job_id, {"stages": json.dumps(stages), "stage": "download", "progress": 0.05})
+        return db.q1("SELECT * FROM videos WHERE id=?", (video["id"],)), stages
 
 
 worker = Worker()

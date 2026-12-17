@@ -37,6 +37,11 @@ ALLOWED_VIDEO_EXT = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
 ALLOWED_IMAGE_EXT = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
 MAX_UPLOAD_MB = int(os.environ.get("FYP_MAX_UPLOAD_MB", "500"))
 
+# Paste-a-link intake (prototype/backend/fetch.py). The size limit is FYP_MAX_UPLOAD_MB.
+LINK_MAX_DURATION_SEC = int(os.environ.get("FYP_LINK_MAX_DURATION_SEC", "1200"))
+# The server downloads the link itself, so links to localhost / the local network are refused unless allowed.
+LINK_ALLOW_PRIVATE = os.environ.get("FYP_LINK_ALLOW_PRIVATE", "0") == "1"
+
 # Browser origins allowed to call this server from another site, e.g. the GitHub Pages copy
 # of the front end: FYP_CORS_ORIGINS=https://<owner>.github.io  (comma-separated). Empty = same origin only.
 CORS_ORIGINS = [o.strip().rstrip("/") for o in os.environ.get("FYP_CORS_ORIGINS", "").split(",") if o.strip()]
