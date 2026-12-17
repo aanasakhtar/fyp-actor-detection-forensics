@@ -556,6 +556,13 @@ class SkyraVideoDetector:
         # Qwen's BPE merges the closing ">" of "<answer>" with the verdict's first letter, so
         # "<answer>Fake</answer>" is generated as "<", "answer", ">F", "ake", ... and none of the
         # whole-word ids above appear. Add those first pieces (">F"/">f", ">R"/">r") as verdict tokens.
+        # Encoding the piece itself matters: Qwen encodes ">Real" as ">" + "Real", yet ">R" is still a
+        # vocabulary token and is the Real alternative the model weighs against ">F" at that step.
+        # Leaving it out would compare ">F" only with the much weaker whole-word "Real" and inflate p(Fake).
+        for piece, bucket in ((">F", fake_ids), (">f", fake_ids), (">R", real_ids), (">r", real_ids)):
+            ids = tok.encode(piece, add_special_tokens=False)
+            if len(ids) == 1 and tok.decode([ids[0]]) == piece:
+                bucket.add(ids[0])
         for w, bucket in ((">Fake", fake_ids), (">fake", fake_ids), (">Real", real_ids), (">real", real_ids)):
             ids = tok.encode(w, add_special_tokens=False)
             if len(ids) >= 2:
