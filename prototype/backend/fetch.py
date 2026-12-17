@@ -233,6 +233,14 @@ def _ytdlp(url: str, dest_dir: Path, progress: ProgressFn) -> Tuple[Path, Dict[s
         if other != path:
             other.unlink(missing_ok=True)
 
+    def text(*keys: str) -> Optional[str]:
+        """First non-empty metadata value, trimmed (platforms sometimes pad channel names with spaces)."""
+        for k in keys:
+            v = info.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return None
+
     extractor = (info.get("extractor_key") or info.get("extractor") or "web").lower()
     meta = {
         "method": "ytdlp",
@@ -242,8 +250,8 @@ def _ytdlp(url: str, dest_dir: Path, progress: ProgressFn) -> Tuple[Path, Dict[s
         "platform_id": info.get("id"),
         "source_id": f"{extractor}:{info['id']}" if info.get("id") else None,
         "webpage_url": info.get("webpage_url") or url,
-        "title": info.get("title"),
-        "publisher": info.get("channel") or info.get("uploader") or info.get("uploader_id"),
+        "title": text("title"),
+        "publisher": text("channel", "uploader", "uploader_id"),
         "publisher_url": info.get("channel_url") or info.get("uploader_url"),
         "upload_date": info.get("upload_date"),
         "duration_sec": info.get("duration"),

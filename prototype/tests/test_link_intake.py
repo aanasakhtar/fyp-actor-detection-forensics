@@ -164,3 +164,27 @@ def test_failed_download_marks_job_failed_without_findings(tmp_path, monkeypatch
     assert stages["download"]["state"] == "failed"
     assert all(s["state"] == "skipped" for k, s in stages.items() if k != "download")
     assert job["result"] is None and video["stored_path"] == ""
+
+
+def test_ytdlp_metadata_is_trimmed(tmp_path, monkeypatch):
+    """YouTube can pad channel names with spaces; stored metadata is trimmed."""
+    yt_dlp = pytest.importorskip("yt_dlp")
+    _reload(monkeypatch, tmp_path)
+    from prototype.backend import fetch
+
+    class FakeYDL:
+        def __init__(self, opts):
+            self.opts = opts
+        def __enter__(self):
+            return self
+        def __exit__(self, *a):
+            return False
+        def extract_info(self, url, download):
+            Path(self.opts["outtmpl"].replace("%(ext)s", "mp4")).write_bytes(b"x" * 10)
+            return {"id": "abc", "extractor_key": "Youtube", "title": " Clip ", "channel": "RG Music ", "duration": 155}
+
+    monkeypatch.setattr(yt_dlp, "YoutubeDL", FakeYDL)
+    monkeypatch.setattr(fetch, "_guard_host", lambda url: None)
+    path, meta = fetch.fetch_video("https://www.youtube.com/watch?v=abc", "ytdlp", dest_dir=tmp_path)
+    assert meta["publisher"] == "RG Music" and meta["title"] == "Clip" and meta["source_id"] == "youtube:abc"
+    assert path.is_file()
