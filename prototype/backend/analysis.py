@@ -496,68 +496,83 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
             for t in escalated_tracks:
                 t["alteration"]["decided_by"] = f"Stage1_Only (Stage2 {sky.state})"
         else:
-            from pipeline.forensics.hybrid_cascade import combine_cascade_prediction
+            try:
+                from pipeline.forensics.hybrid_cascade import combine_cascade_prediction
 
-            st.set("stage2", "running", "Running Skyra-RL full-scene VLM verification...", 0.86)
-            sky_out = registry.skyra_analyze_video(video_path)
-            t_sky = float(T["stage2_skyra_threshold"])
-            if no_face_escalation:
-                comb = combine_cascade_prediction(
-                    p_stage1=0.0,
-                    t_stage1=float(T["stage1_temporal_threshold"]),
-                    has_face=False,
-                    escalated=True,
-                    p_skyra=sky_out["score"],
-                    skyra_verdict=sky_out["verdict"],
-                    t_skyra=t_sky,
-                    skyra_artifacts=sky_out["artifacts"],
-                )
-                stage2_video_result = {
-                    **sky_out,
-                    "state": "available",
-                    "triggered_by": "no_face",
-                    "cascade_score": round(float(comb["cascade_score"]), 4),
-                    "cascade_pred": int(comb["cascade_pred"]),
-                    "decided_by": comb["decided_by"],
-                }
-            else:
-                last_comb = None
-                for t in escalated_tracks:
-                    p_s1 = float(t["alteration"]["score"]) if t["alteration"].get("score") is not None else 0.0
-                    t_s1 = float(t["alteration"].get("threshold", T["stage1_temporal_threshold"]))
+                st.set("stage2", "running", "Running Skyra-RL full-scene VLM verification...", 0.86)
+                sky_out = registry.skyra_analyze_video(video_path)
+                t_sky = float(T["stage2_skyra_threshold"])
+                if no_face_escalation:
                     comb = combine_cascade_prediction(
-                        p_stage1=p_s1,
-                        t_stage1=t_s1,
-                        has_face=True,
+                        p_stage1=0.0,
+                        t_stage1=float(T["stage1_temporal_threshold"]),
+                        has_face=False,
                         escalated=True,
                         p_skyra=sky_out["score"],
                         skyra_verdict=sky_out["verdict"],
                         t_skyra=t_sky,
                         skyra_artifacts=sky_out["artifacts"],
                     )
-                    last_comb = comb
-                    t["alteration"].update({
-                        "stage1_score": t["alteration"].get("score"),
-                        "stage1_threshold": round(t_s1, 4),
-                        "score": round(float(comb["cascade_score"]), 4),
-                        "threshold": round(t_sky, 4),
-                        "status": "possible_alteration" if comb["cascade_pred"] == 1 else "no_alteration_indicated",
-                        "method": "P3_Temporal_PE -> Skyra-RL",
+                    stage2_video_result = {
+                        **sky_out,
+                        "state": "available",
+                        "triggered_by": "no_face",
+                        "cascade_score": round(float(comb["cascade_score"]), 4),
+                        "cascade_pred": int(comb["cascade_pred"]),
                         "decided_by": comb["decided_by"],
-                        "skyra_score": round(float(sky_out["score"]), 4),
-                        "skyra_verdict": sky_out["verdict"],
-                        "skyra_artifacts": sky_out["artifacts"],
-                        "skyra_reasoning": sky_out["reasoning"],
-                    })
+                    }
+                else:
+                    last_comb = None
+                    for t in escalated_tracks:
+                        p_s1 = float(t["alteration"]["score"]) if t["alteration"].get("score") is not None else 0.0
+                        t_s1 = float(t["alteration"].get("threshold", T["stage1_temporal_threshold"]))
+                        comb = combine_cascade_prediction(
+                            p_stage1=p_s1,
+                            t_stage1=t_s1,
+                            has_face=True,
+                            escalated=True,
+                            p_skyra=sky_out["score"],
+                            skyra_verdict=sky_out["verdict"],
+                            t_skyra=t_sky,
+                            skyra_artifacts=sky_out["artifacts"],
+                        )
+                        last_comb = comb
+                        t["alteration"].update({
+                            "stage1_score": t["alteration"].get("score"),
+                            "stage1_threshold": round(t_s1, 4),
+                            "score": round(float(comb["cascade_score"]), 4),
+                            "threshold": round(t_sky, 4),
+                            "status": "possible_alteration" if comb["cascade_pred"] == 1 else "no_alteration_indicated",
+                            "method": "P3_Temporal_PE -> Skyra-RL",
+                            "decided_by": comb["decided_by"],
+                            "skyra_score": round(float(sky_out["score"]), 4),
+                            "skyra_verdict": sky_out["verdict"],
+                            "skyra_artifacts": sky_out["artifacts"],
+                            "skyra_reasoning": sky_out["reasoning"],
+                        })
+                    stage2_video_result = {
+                        **sky_out,
+                        "state": "available",
+                        "triggered_by": "stage1_uncertain",
+                        "cascade_score": round(float(last_comb["cascade_score"]), 4) if last_comb else None,
+                        "cascade_pred": int(last_comb["cascade_pred"]) if last_comb else None,
+                        "decided_by": last_comb["decided_by"] if last_comb else None,
+                    }
+                st.set("stage2", "done", f"Skyra-RL verdict: {sky_out['verdict']} (p={sky_out['score']:.2f}).", 0.90)
+            except Exception as e:
+                # Stage 2 failed: keep each track's Stage-1 result, show no Stage-2 score.
+                reason = f"{type(e).__name__}: {e}"
+                st.set("stage2", "failed", f"Skyra-RL inference failed: {reason}", 0.90)
+                limitations.append(f"Stage-2 Skyra-RL verification failed: {reason}")
                 stage2_video_result = {
-                    **sky_out,
-                    "state": "available",
-                    "triggered_by": "stage1_uncertain",
-                    "cascade_score": round(float(last_comb["cascade_score"]), 4) if last_comb else None,
-                    "cascade_pred": int(last_comb["cascade_pred"]) if last_comb else None,
-                    "decided_by": last_comb["decided_by"] if last_comb else None,
+                    "state": "failed",
+                    "reason": reason,
+                    "triggered_by": "no_face" if no_face_escalation else "stage1_uncertain",
                 }
-            st.set("stage2", "done", f"Skyra-RL verdict: {sky_out['verdict']} (p={sky_out['score']:.2f}).", 0.90)
+                for t in escalated_tracks:
+                    t["alteration"]["decided_by"] = "Stage1_Only (Stage2 failed)"
+                    for k in ("skyra_score", "skyra_verdict", "skyra_artifacts", "skyra_reasoning"):
+                        t["alteration"].pop(k, None)
     timings["stage2"] = time.time() - t_s2
 
     # ---------------------------------------------------------------- 5. evidence

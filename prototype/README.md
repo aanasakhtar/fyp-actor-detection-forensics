@@ -33,6 +33,10 @@ generative T2V methods (strictly zero training/test leakage; see `docs/BENCHMARK
 indicates which stages are `disabled` or `unavailable` and falls back to configured repository cutoffs rather than
 inventing scores.)*
 
+If `Skyra-RL` is loaded but a run fails (for example out of GPU memory, or no `Real`/`Fake` answer), the
+detector's `0.50` / `Error` placeholder is not shown as a score. The case marks Stage 2 as `failed` with the
+reason, and each escalated track keeps its Stage-1 result (`decided_by = Stage1_Only (Stage2 failed)`).
+
 ## Quick start
 
 ### Linux / macOS
