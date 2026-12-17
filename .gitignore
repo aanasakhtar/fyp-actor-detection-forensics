@@ -123,6 +123,10 @@ results/*
 Thumbs.db
 Desktop.ini
 
+# Prototype runtime data (uploads, evidence, SQLite)
+prototype/data/
+scraper/video_storage/
+
 # Claude Code local overrides
 CLAUDE.local.md
 .claude/settings.local.json

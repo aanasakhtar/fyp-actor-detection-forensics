@@ -46,3 +46,24 @@ Tests: `PGDATABASE=... python -m pytest` (needs a PostgreSQL; Apify and download
   their output sometimes; the mapping accepts several field names, but check one real run.
 - Instagram/Facebook keyword search is turned into a hashtag (spaces removed). Use `@account` for a person's page.
 - Each Apify run costs Apify credit; `RESULTS_PER_SEARCH` (default 20) controls size.
+
+## Sending downloads to the monitoring prototype
+
+`collector.send_to_analysis` hands every downloaded video (`Queued` with a file) to the likeness monitoring
+prototype in `../prototype` through its intake API (`POST /api/ingest`, see `prototype/docs/SCRAPER_ADAPTER.md`).
+Face detection, identity matching and alteration analysis then run there, and the result comes back into the
+`videos` table.
+
+    # terminal 1, repository root: start the prototype and let it read this folder's downloads
+    FYP_INGEST_ROOTS="$PWD/scraper/video_storage" ./prototype/run.sh
+
+    # terminal 2, scraper/: the full chain
+    python -m database.create_tables                         # adds the analysis_job_id column
+    python -m collector.discover "Fawad Khan" -p youtube
+    python -m collector.admin download --all
+    python -m collector.send_to_analysis run --wait          # or --actor-id N to check one actor
+
+Statuses written back: `Sent for analysis`, then `Analysed`, `No usable face` or `Failed`. `status_reason`
+keeps the case number and the model labels; open `http://127.0.0.1:8000/#/jobs/<case>` to review. The labels
+are possible matches and possible AI alteration that need a reviewer, not confirmed violations.
+Use `MONITORING_SERVER` (default `http://127.0.0.1:8000`) if the prototype runs elsewhere.
