@@ -29,12 +29,30 @@ const STATIC_SITE = !!CONFIG.staticSite;
 const SERVER = STATIC_SITE ? (store.get(SERVER_KEY) || "") : "";
 const API_MODE = !STATIC_SITE ? "same-origin" : SERVER ? "remote" : "static-demo";
 
-// Media links from a remote server are relative to it (/media/..., /api/videos/1/media).
+// ------------------------------------------------------------------ sign-in
+// A server started with FYP_ACCESS_PASSWORD asks for that password (see "Access password" in the README).
+// The session token it returns is kept for this browser tab only (sessionStorage) and sent with every request.
+// <img> and <video> cannot send headers, so media links carry it as ?access=... instead.
+const TOKEN_KEY = "fyp-access-token:" + (SERVER || location.origin);
+const session = {
+  get: () => { try { return sessionStorage.getItem(TOKEN_KEY); } catch (e) { return null; } },
+  set: (t) => { try { sessionStorage.setItem(TOKEN_KEY, t); } catch (e) { /* this page only */ } },
+  remove: () => { try { sessionStorage.removeItem(TOKEN_KEY); } catch (e) { /* nothing to remove */ } },
+};
+let accessToken = session.get();
+let loginRequired = false;
+let appReady = false; // false while the sign-in screen is showing, so timers and links do not call the API
+class SignInRequired extends Error {}
+
+// Media links from the server are relative to it (/media/..., /api/videos/1/media).
+const isMediaPath = (v) => /^\/(media\/|api\/videos\/\d+\/media$)/.test(v);
 function absolutize(x) {
   if (Array.isArray(x)) return x.map(absolutize);
   if (x && typeof x === "object") {
     for (const [k, v] of Object.entries(x)) {
-      x[k] = (k === "url" || k.endsWith("_url")) && typeof v === "string" && v.startsWith("/") ? SERVER + v : absolutize(v);
+      if ((k === "url" || k.endsWith("_url")) && typeof v === "string" && v.startsWith("/")) {
+        x[k] = SERVER + v + (accessToken && isMediaPath(v) ? (v.includes("?") ? "&" : "?") + "access=" + encodeURIComponent(accessToken) : "");
+      } else x[k] = absolutize(v);
     }
   }
   return x;
@@ -42,6 +60,7 @@ function absolutize(x) {
 
 async function api(path, opts = {}) {
   if (API_MODE === "static-demo") return window.DemoBackend.handle(path, opts);
+  if (accessToken) opts = { ...opts, headers: { ...(opts.headers || {}), Authorization: "Bearer " + accessToken } };
   let res;
   try { res = await fetch(API_MODE === "remote" ? SERVER + path : path, opts); }
   catch (e) {
@@ -49,8 +68,53 @@ async function api(path, opts = {}) {
     throw e;
   }
   const body = res.headers.get("content-type")?.includes("json") ? await res.json() : await res.text();
+  if (res.status === 401 && !path.startsWith("/api/auth/")) {
+    // Missing, expired or revoked session: ask for the password again.
+    accessToken = null; session.remove(); loginRequired = true;
+    showSignIn("Your session has ended. Sign in again.");
+    throw new SignInRequired("Sign in required.");
+  }
   if (!res.ok) throw new Error(body?.detail ? (typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail)) : res.statusText);
-  return API_MODE === "remote" ? absolutize(body) : body;
+  return absolutize(body);
+}
+
+function showSignIn(message = "") {
+  appReady = false;
+  stopPolling();
+  document.getElementById("nav").hidden = true;
+  document.getElementById("model-pill").hidden = true;
+  document.getElementById("sign-out")?.remove();
+  const where = API_MODE === "remote" ? `The analysis server at <code>${esc(SERVER)}</code>` : "This analysis server";
+  $app.innerHTML = `<div class="panel signin">
+      <h1>Sign in</h1>
+      <p class="muted">${where} is protected because it holds actors' reference photos and case evidence. Enter the access password the server was started with.</p>
+      <form id="signin-form">
+        <label for="signin-password">Access password</label>
+        <input id="signin-password" type="password" autocomplete="current-password" required autofocus>
+        <div class="row tight" style="margin-top:12px"><button class="primary" type="submit">Sign in</button>
+          ${API_MODE === "remote" ? `<button type="button" id="signin-disconnect">Use the static demo instead</button>` : ""}</div>
+        <div id="signin-msg" class="small" role="alert">${esc(message)}</div>
+      </form></div>`;
+  document.getElementById("signin-disconnect")?.addEventListener("click", () => { store.remove(SERVER_KEY); location.reload(); });
+  document.getElementById("signin-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const msg = document.getElementById("signin-msg");
+    msg.textContent = "Checking…";
+    try {
+      const r = await api("/api/auth/login", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password: document.getElementById("signin-password").value }) });
+      if (r.token) { accessToken = r.token; session.set(r.token); }
+      start();
+    } catch (err) { msg.textContent = err.message; }
+  });
+}
+
+function signOutButton() {
+  if (!loginRequired || document.getElementById("sign-out")) return;
+  const b = document.createElement("button");
+  b.id = "sign-out"; b.className = "small sign-out"; b.textContent = "Sign out";
+  b.addEventListener("click", () => { session.remove(); location.reload(); });
+  document.querySelector(".topbar").appendChild(b);
 }
 
 function siteBanner() {
@@ -66,7 +130,7 @@ function siteBanner() {
          <button class="small primary" id="srv-connect">Connect a local server</button><button class="small" id="srv-reset">Reset demo data</button>
          <span id="srv-msg" class="small"></span></div>`;
   document.querySelector(".topbar").after(el);
-  document.getElementById("srv-disconnect")?.addEventListener("click", () => { store.remove(SERVER_KEY); location.reload(); });
+  document.getElementById("srv-disconnect")?.addEventListener("click", () => { session.remove(); store.remove(SERVER_KEY); location.reload(); });
   document.getElementById("srv-reset")?.addEventListener("click", async (e) => {
     // Two clicks instead of confirm(), which sandboxed frames refuse.
     if (!e.target.dataset.armed) { e.target.dataset.armed = "1"; e.target.textContent = "Click again to clear saved cases and requests"; return; }
@@ -78,8 +142,10 @@ function siteBanner() {
     if (!/^https?:\/\/[^/]+$/.test(url)) { msg.textContent = "Enter an address like http://127.0.0.1:8000"; return; }
     msg.textContent = "Checking…";
     try {
-      const r = await fetch(url + "/api/system/models");
-      if (!r.ok || !(await r.json()).components) throw new Error();
+      // Public on servers with a login; older servers without one answer the models route instead.
+      let r = await fetch(url + "/api/auth/status");
+      if (r.status === 404) { r = await fetch(url + "/api/system/models"); if (!r.ok || !(await r.json()).components) throw new Error(); }
+      else if (!r.ok || !("login_required" in (await r.json()))) throw new Error();
       store.set(SERVER_KEY, url); location.reload();
     } catch (e) {
       msg.innerHTML = `Could not reach <code>${esc(url)}</code>. Start the prototype with <code>FYP_CORS_ORIGINS=${esc(location.origin)} ./prototype/run.sh</code> and allow local network access if the browser asks.`;
@@ -133,6 +199,7 @@ document.addEventListener("click", (e) => { const z = e.target.closest("[data-zo
 
 // ------------------------------------------------------------------ model pill
 async function refreshModelPill() {
+  if (!appReady) return;
   try {
     cachedModels = await api("/api/system/models");
     const c = cachedModels.components;
@@ -159,13 +226,14 @@ const routes = [
   [/^#\/system$/, viewSystem],
 ];
 async function route() {
+  if (!appReady) return;
   stopPolling();
   const h = location.hash || "#/monitor";
   document.querySelectorAll("#nav a").forEach((a) => a.classList.toggle("active", h.startsWith("#/" + a.dataset.route) || (a.dataset.route === "monitor" && h.startsWith("#/jobs"))));
   for (const [re, fn] of routes) {
     const m = h.match(re);
     if (m) {
-      try { await fn(...m.slice(1)); } catch (e) { $app.innerHTML = `<div class="notice error">${esc(e.message)}</div>`; }
+      try { await fn(...m.slice(1)); } catch (e) { if (!(e instanceof SignInRequired)) $app.innerHTML = `<div class="notice error">${esc(e.message)}</div>`; }
       return;
     }
   }
@@ -817,6 +885,25 @@ async function viewSystem() {
 }
 window.loadModel = async (k, retry = false) => { await api(`/api/system/models/${k}/load${retry ? "?retry=true" : ""}`, { method: "POST" }); setTimeout(viewSystem, 500); };
 
+// Ask for the password first when the server has one; otherwise start as before.
+async function start() {
+  if (API_MODE !== "static-demo") {
+    try {
+      const st = await api("/api/auth/status");
+      loginRequired = !!st.login_required;
+      if (st.login_required && !st.signed_in) { accessToken = null; session.remove(); showSignIn(); return; }
+    } catch (e) {
+      if (e instanceof SignInRequired) return;
+      // Older server without /api/auth/status: no login there, carry on.
+    }
+  }
+  document.getElementById("nav").hidden = false;
+  document.getElementById("model-pill").hidden = false;
+  appReady = true;
+  signOutButton();
+  refreshModelPill();
+  route();
+}
+
 siteBanner();
-refreshModelPill();
-route();
+start();

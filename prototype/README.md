@@ -115,6 +115,44 @@ python -m http.server -d _site 8080     # open http://127.0.0.1:8080
 The published site contains only the front-end files and `demo-data.json`: no videos, face images, reference
 photos, evidence frames or model outputs.
 
+## Access password (required before exposing the server publicly)
+
+Without a password the server lets anyone who can reach it see and change actor profiles, reference photos,
+evidence frames and cases. That is fine on `127.0.0.1`, but **not** behind a public tunnel such as Tailscale Funnel
+or Cloudflare Tunnel. Start the server with a password of at least 12 characters:
+
+```powershell
+# Windows (PowerShell), before starting uvicorn
+$env:FYP_ACCESS_PASSWORD = "<a long passphrase you share only with reviewers>"
+$env:FYP_CORS_ORIGINS    = "https://aanasakhtar.github.io"
+```
+
+```bash
+# Linux / macOS
+FYP_ACCESS_PASSWORD='<long passphrase>' FYP_CORS_ORIGINS=https://aanasakhtar.github.io ./prototype/run.sh
+```
+
+Then, on the GitHub Pages copy, **Connect a local server** with the public address (for example the Funnel URL)
+and sign in with that password. Opening the server's own address directly shows the same sign-in screen.
+
+What it protects (`prototype/backend/auth.py`):
+
+* Every `/api/...` route, every `/media/...` file (reference photos, evidence frames), uploaded videos and the
+  FastAPI docs need a session token. Only `/api/auth/status`, `/api/auth/login` and the page files
+  (`index.html`, `app.js`, `styles.css`, which hold no data) are public.
+* Signing in returns a token valid for `FYP_SESSION_HOURS` (default 12). The page keeps it for that browser tab only
+  (`sessionStorage`) and sends it as `Authorization: Bearer ...`. Images and videos cannot send headers, so media
+  links carry the same token as `?access=...`; API routes never accept it that way.
+* Tokens are signed with a key derived from the password and a random secret in `FYP_DATA_DIR/.session_secret`.
+  Changing the password, or deleting that file, signs everyone out. The password is never written to disk.
+* After 10 wrong passwords in 5 minutes, sign-in is refused for everyone for the rest of that window. The limit is
+  server-wide because a tunnel makes every visitor look like `127.0.0.1`.
+* Protected responses are sent with `Cache-Control: private, no-store` and `Referrer-Policy: no-referrer`.
+
+Limits: it is one shared password, not user accounts or roles, and it does not log who did what (the reviewer name
+on a case is still typed in by hand). uvicorn's access log on the server machine records media URLs, including
+their `?access=` token. With `FYP_CORS_ORIGINS` set and no password, the server prints a warning when it starts.
+
 ## Required software and model files
 
 | Component | Used for | Software | Model files (loaded / downloaded on first run) |
@@ -179,6 +217,8 @@ the reason, and no findings are shown. **Run again** retries the download.
 | `FYP_MAX_UPLOAD_MB` | `500` | Upload size limit, also applied to videos fetched from a link |
 | `FYP_LINK_MAX_DURATION_SEC` | `1200` | Longest video yt-dlp will fetch from a link (20 minutes) |
 | `FYP_LINK_ALLOW_PRIVATE` | `0` | `1` lets links point at `localhost` or the local network. Off by default, because the server fetches the link itself |
+| `FYP_ACCESS_PASSWORD` | unset | Shared password (12+ characters) required for every API route and media file. Unset means no login. See *Access password* |
+| `FYP_SESSION_HOURS` | 12 | How long a sign-in lasts |
 | `FYP_CORS_ORIGINS` | unset | Comma-separated browser origins allowed to call this server from another site, e.g. `https://aanasakhtar.github.io` for the GitHub Pages copy. Unset means same origin only |
 | `HF_TOKEN` | unset | Only needed for gated Hugging Face models |
 
@@ -213,7 +253,7 @@ The repository notebook wrappers fall back quietly when a model is missing (`SCR
 ### Remaining prototype scope & constraints
 * Faces completely between 2 fps sampled frames or in extreme profile poses may still be missed; "no faces found" triggers Stage-2 AI screening (when `FYP_ENABLE_SKYRA=1`) rather than assuming an actor is absent.
 * **Stage-2 `Skyra-RL` requires a CUDA GPU (≥12 GB VRAM):** On CPU-only laptops `FYP_ENABLE_SKYRA` defaults to `0` (`disabled`), so only Stage-1 forensics run locally.
-* Marketplace data (profiles, offers, agreements, requests) is stored locally in SQLite without user accounts, auth roles, payments, or external notifications.
+* Marketplace data (profiles, offers, agreements, requests) is stored locally in SQLite without user accounts, auth roles, payments, or external notifications. Access can be limited with one shared password (`FYP_ACCESS_PASSWORD`).
 * One analysis job runs at a time in a background thread (jobs persist across server restarts).
 
 ## Continuous integration

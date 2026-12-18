@@ -17,12 +17,12 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import db, settings
+from . import auth, db, settings
 from .ingest import (CandidateVideo, IngestError, create_job, register_video, resolve_actor_ids, submit_candidate,
                      submit_link)
 from .models import registry
@@ -40,6 +40,26 @@ async def lifespan(_app):
 
 
 app = FastAPI(title="Likeness Monitoring Prototype", version="0.1.0", lifespan=lifespan)
+
+if auth.ENABLED:
+    # Added before CORS so the CORS middleware wraps it: preflights are answered and 401s
+    # still carry CORS headers, which lets the GitHub Pages copy show "sign in" instead of a network error.
+    @app.middleware("http")
+    async def _require_login(request: Request, call_next):
+        path = request.url.path
+        if request.method != "OPTIONS" and auth.is_protected(path):
+            if not auth.token_valid(auth.request_token(request.method, path, request.headers, request.query_params)):
+                return JSONResponse({"detail": "Sign in required."}, status_code=401,
+                                    headers={"WWW-Authenticate": "Bearer"})
+            response = await call_next(request)
+            response.headers["Cache-Control"] = "private, no-store"
+            response.headers["Referrer-Policy"] = "no-referrer"
+            return response
+        return await call_next(request)
+elif settings.CORS_ORIGINS:
+    print("WARNING: FYP_CORS_ORIGINS is set but FYP_ACCESS_PASSWORD is not. Anyone who can reach this server can see "
+          "and change actor profiles, reference photos and cases. Set FYP_ACCESS_PASSWORD before exposing it "
+          "through a public tunnel.", flush=True)
 
 if settings.CORS_ORIGINS:
     # Lets the static front end (GitHub Pages) use this server when the visitor connects it.
@@ -115,6 +135,31 @@ def _job_public(j: Dict[str, Any], full: bool = False) -> Dict[str, Any]:
         j["outcome"] = (result or {}).get("outcome")
         j.pop("result", None)
     return j
+
+
+# ---------------------------------------------------------------- sign-in
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    """Public: tells the front end whether it must ask for the access password."""
+    signed_in = (not auth.ENABLED) or auth.token_valid(auth.request_token("POST", "", request.headers, {}))
+    return {"login_required": auth.ENABLED, "signed_in": signed_in}
+
+
+class LoginIn(BaseModel):
+    password: str = Field(..., max_length=1024)
+
+
+@app.post("/api/auth/login")
+def auth_login(body: LoginIn):
+    if not auth.ENABLED:
+        return {"token": None, "expires_at": None, "login_required": False}
+    try:
+        ok = auth.check_password(body.password)
+    except auth.TooManyAttempts:
+        raise HTTPException(429, "Too many failed sign-in attempts. Wait a few minutes and try again.")
+    if not ok:
+        raise HTTPException(401, "Wrong password.")
+    return {**auth.issue_token(), "login_required": True}
 
 
 # ---------------------------------------------------------------- system

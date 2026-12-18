@@ -60,7 +60,7 @@ main { max-width: 1240px; margin: 24px auto; padding: 0 24px; }
 .notice.error { border-color: var(--match); background: var(--match-soft); }
 
 label { display: block; font-size: .85rem; font-weight: 600; margin: 10px 0 4px; }
-input[type=text], input[type=url], input[type=date], input[type=number], textarea, select {
+input[type=text], input[type=password], input[type=url], input[type=date], input[type=number], textarea, select {
   width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 8px; font: inherit; background: #fff;
 }
 textarea { min-height: 70px; resize: vertical; }
@@ -156,3 +156,11 @@ video { width: 100%; max-height: 360px; background: #000; border-radius: 8px; }
 .site-banner input { width: 210px; padding: 6px 8px; }
 .site-banner #srv-msg { flex-basis: 100%; }
 .site-banner #srv-msg:empty { display: none; }
+
+/* Sign-in (servers started with FYP_ACCESS_PASSWORD) */
+.signin { max-width: 440px; margin: 48px auto; }
+.signin h1 { margin-top: 0; }
+.signin input { width: 100%; }
+.signin #signin-msg { margin-top: 10px; min-height: 1.2em; }
+.topbar .sign-out { margin-left: 8px; background: #26304a; color: #cdd5e3; border-color: #3a4560; }
+[hidden] { display: none !important; }
