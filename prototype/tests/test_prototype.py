@@ -485,3 +485,74 @@ def test_cross_origin_allowed_for_configured_pages_origin(tmp_path, monkeypatch)
         assert pre.headers.get("access-control-allow-private-network") == "true"
         other = c.get("/api/actors", headers={"Origin": "https://other.example"})
         assert "access-control-allow-origin" not in other.headers
+
+
+# ---------------------------------------------------------------- access password (FYP_ACCESS_PASSWORD)
+PASSWORD = "correct horse battery"
+
+
+def test_no_password_keeps_server_open(tmp_path, monkeypatch):
+    monkeypatch.delenv("FYP_ACCESS_PASSWORD", raising=False)
+    with _client_with_env(tmp_path, monkeypatch) as c:
+        assert c.get("/api/auth/status").json() == {"login_required": False, "signed_in": True}
+        assert c.get("/api/actors").status_code == 200
+
+
+def test_password_protects_api_media_and_docs(tmp_path, monkeypatch):
+    with _client_with_env(tmp_path, monkeypatch, FYP_ACCESS_PASSWORD=PASSWORD) as c:
+        ref_dir = tmp_path / "data" / "references"
+        (ref_dir / "a1_test.jpg").write_bytes(b"not really a jpeg")
+        assert c.get("/api/auth/status").json() == {"login_required": True, "signed_in": False}
+        for path in ("/api/actors", "/api/jobs", "/api/system/models", "/media/references/a1_test.jpg",
+                     "/api/videos/1/media", "/openapi.json", "/docs"):
+            assert c.get(path).status_code == 401, path
+        assert c.post("/api/actors", json={"name": "X"}).status_code == 401
+        assert c.delete("/api/actors/1/references/1").status_code == 401
+        # The page itself holds no data and stays public, so it can show the sign-in form.
+        assert c.get("/").status_code == 200
+
+        assert c.post("/api/auth/login", json={"password": "wrong password!"}).status_code == 401
+        tok = c.post("/api/auth/login", json={"password": PASSWORD}).json()["token"]
+        h = {"Authorization": f"Bearer {tok}"}
+        assert c.get("/api/auth/status", headers=h).json()["signed_in"] is True
+        r = c.get("/api/actors", headers=h)
+        assert r.status_code == 200 and r.headers["cache-control"] == "private, no-store"
+        # <img> cannot send headers: media accepts the token as ?access=, API routes do not.
+        assert c.get(f"/media/references/a1_test.jpg?access={tok}").status_code == 200
+        assert c.get(f"/api/actors?access={tok}").status_code == 401
+        assert c.get("/media/references/a1_test.jpg?access=v1.9999999999.forged").status_code == 401
+
+
+def test_expired_or_tampered_token_rejected(tmp_path, monkeypatch):
+    with _client_with_env(tmp_path, monkeypatch, FYP_ACCESS_PASSWORD=PASSWORD) as c:
+        from prototype.backend import auth
+        old = auth.issue_token(now=1_000_000)["token"]
+        assert not auth.token_valid(old)
+        good = auth.issue_token()["token"]
+        v, exp, sig = good.split(".")
+        assert not auth.token_valid(f"{v}.{int(exp) + 3600}.{sig}")
+        assert c.get("/api/actors", headers={"Authorization": f"Bearer {old}"}).status_code == 401
+
+
+def test_failed_sign_ins_are_limited(tmp_path, monkeypatch):
+    with _client_with_env(tmp_path, monkeypatch, FYP_ACCESS_PASSWORD=PASSWORD) as c:
+        from prototype.backend import auth
+        monkeypatch.setattr(auth.time, "sleep", lambda s: None)
+        for _ in range(auth.MAX_FAILURES):
+            assert c.post("/api/auth/login", json={"password": "nope nope nope"}).status_code == 401
+        assert c.post("/api/auth/login", json={"password": PASSWORD}).status_code == 429
+
+
+def test_short_password_refused(tmp_path, monkeypatch):
+    with pytest.raises(RuntimeError, match="at least"):
+        _client_with_env(tmp_path, monkeypatch, FYP_ACCESS_PASSWORD="short")
+
+
+def test_unauthorised_reply_keeps_cors_headers_for_pages_copy(tmp_path, monkeypatch):
+    with _client_with_env(tmp_path, monkeypatch, FYP_ACCESS_PASSWORD=PASSWORD,
+                          FYP_CORS_ORIGINS="https://example.github.io") as c:
+        pre = c.options("/api/actors", headers={"Origin": "https://example.github.io", "Access-Control-Request-Method": "GET",
+                                                 "Access-Control-Request-Headers": "authorization"})
+        assert pre.status_code == 200
+        r = c.get("/api/actors", headers={"Origin": "https://example.github.io"})
+        assert r.status_code == 401 and r.headers["access-control-allow-origin"] == "https://example.github.io"
