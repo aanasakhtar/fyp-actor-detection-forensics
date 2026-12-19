@@ -76,21 +76,43 @@ class ServerUnavailable(Exception):
     """The address answered, but not as the prototype (e.g. a stopped codespace or a private port)."""
 
 
-def _from_prototype(r) -> bool:
-    return r.headers.get("content-type", "").startswith("application/json") or r.status_code in (204,)
+def _detail(r) -> str:
+    try:
+        d = r.json()
+        return str(d.get("detail", d)) if isinstance(d, dict) else str(d)
+    except ValueError:
+        return (r.text or "")[:200]
+
+
+def _prototype_says(r, detail: str) -> bool:
+    """True only when the reply is the prototype's own JSON with this exact detail text."""
+    if not r.headers.get("content-type", "").startswith("application/json"):
+        return False
+    try:
+        return r.json().get("detail") == detail
+    except (ValueError, AttributeError):
+        return False
+
+
+class JobRefused(Exception):
+    """The server answered a job request with an error (e.g. its video is missing)."""
 
 
 def call(method: str, path: str, **kw):
     kw.setdefault("timeout", 60)
     kw.setdefault("allow_redirects", False)  # a private codespace port redirects to a GitHub sign-in page
     r = session.request(method, SERVER + path, **kw)
-    if r.status_code in (401, 404) and _from_prototype(r):
-        if r.status_code == 401:
-            sys.exit("The server refused the worker token (401). Check FYP_WORKER_TOKEN.")
-        if path.startswith("/api/worker"):
-            sys.exit("The server has no worker hand-off (404). Set FYP_WORKER_TOKEN on the server too.")
-    if r.status_code >= 300 and not _from_prototype(r) and not kw.get("stream"):
+    if r.status_code == 401 and _prototype_says(r, "Worker token required."):
+        sys.exit("The server refused the worker token (401). Check FYP_WORKER_TOKEN.")
+    if r.status_code == 404 and path in ("/api/worker/claim", "/api/worker/heartbeat") and _prototype_says(r, "Not Found"):
+        sys.exit("The server has no worker hand-off (404). Set FYP_WORKER_TOKEN on the server too.")
+    json_reply = r.headers.get("content-type", "").startswith("application/json")
+    if r.status_code >= 300 and not json_reply:
+        if not kw.get("stream"):
+            r.close()
         raise ServerUnavailable(f"HTTP {r.status_code} from {SERVER} (server stopped, port private, or starting up)")
+    if r.status_code >= 400 and path.startswith("/api/worker/jobs/"):
+        raise JobRefused(f"HTTP {r.status_code}: {_detail(r)}")
     return r
 
 
@@ -118,17 +140,28 @@ def load_models() -> None:
 def run(job: dict) -> None:
     jid = job["job_id"]
     current_job["id"] = jid
-    log(f"job {jid}: {job['video'].get('title') or job['video'].get('original_name')} "
+    v = job.get("video") or {}
+    log(f"job {jid}: video {v.get('id')} '{v.get('title') or v.get('original_name') or '(untitled)'}' "
         f"against {len(job['actors'])} actor(s)")
     work = SCRATCH / f"job_{jid}"
     work.mkdir(parents=True, exist_ok=True)
     name = job["video"].get("original_name") or "video.mp4"
     video_path = work / ("input" + (Path(name).suffix or ".mp4"))
-    with call("GET", job["video_url"], params={"worker": args.name}, stream=True, timeout=300) as r:
-        if r.status_code != 200:
-            raise ServerUnavailable(f"video download answered HTTP {r.status_code}")
-        with open(video_path, "wb") as f:
-            shutil.copyfileobj(r.raw, f, length=1 << 20)
+    try:
+        with call("GET", job["video_url"], params={"worker": args.name}, stream=True, timeout=300) as r:
+            with open(video_path, "wb") as f:
+                shutil.copyfileobj(r.raw, f, length=1 << 20)
+    except JobRefused as e:
+        # The server has no usable video for this job: record that on the job and carry on.
+        log(f"job {jid}: the server refused its video ({e}); marking the job failed")
+        current_job["id"] = None
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            call("POST", f"/api/worker/jobs/{jid}/fail",
+                 json={"worker": args.name, "error": f"Could not download the job's video from the server: {e}"})
+        except Exception as e2:  # the server re-queues the job after FYP_WORKER_STALE_SEC anyway
+            log(f"job {jid}: could not report the failure: {type(e2).__name__}: {e2}")
+        return
 
     last = [0.0]
     stages_seen = [None]

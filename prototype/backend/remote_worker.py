@@ -184,8 +184,11 @@ def job_video(job_id: int, request: Request, worker: str = ""):
     _claimed(job_id, worker)
     row = db.q1("SELECT v.stored_path FROM jobs j JOIN videos v ON v.id = j.video_id WHERE j.id=?", (job_id,))
     if not row or not row["stored_path"]:
-        raise HTTPException(404, "Video not found")
-    return FileResponse(row["stored_path"])
+        raise HTTPException(404, "This job's video has no stored file on the server.")
+    path = settings.MEDIA_DIR / "videos" / os.path.basename(row["stored_path"])
+    if not os.path.isfile(row["stored_path"]) and not path.is_file():
+        raise HTTPException(404, f"This job's video file is missing on the server ({os.path.basename(row['stored_path'])}).")
+    return FileResponse(row["stored_path"] if os.path.isfile(row["stored_path"]) else path)
 
 
 class Progress(BaseModel):
