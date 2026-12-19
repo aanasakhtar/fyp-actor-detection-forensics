@@ -1,0 +1,24 @@
+# Build context for deploy/cloud-cpu/Dockerfile: only what the prototype server needs.
+.git
+.github
+**/__pycache__
+**/*.pyc
+.venv
+venv
+notebooks
+results
+scraper
+video_storage
+docs
+tests
+prototype/data
+prototype/tests
+*.mp4
+*.webm
+*.mov
+*.zip
+# Model weights are downloaded during the build, except the P3 head, which is copied from weights/ when present.
+*.onnx
+*.safetensors
+*.pth
+*.pkl

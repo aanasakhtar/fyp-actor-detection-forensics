@@ -20,9 +20,16 @@ FRONTEND_DIR = PROTOTYPE_DIR / "frontend"
 
 DATA_DIR = Path(os.environ.get("FYP_DATA_DIR", PROTOTYPE_DIR / "data")).resolve()
 DB_PATH = DATA_DIR / "prototype.sqlite3"
-VIDEO_DIR = DATA_DIR / "videos"
-REFERENCE_DIR = DATA_DIR / "references"
-EVIDENCE_DIR = DATA_DIR / "evidence"
+# Uploaded videos, reference photos and evidence images can live elsewhere, e.g. a Cloud Storage
+# bucket mounted into a Cloud Run container, while the SQLite file stays on local disk.
+MEDIA_DIR = Path(os.environ.get("FYP_MEDIA_DIR", DATA_DIR)).resolve()
+VIDEO_DIR = MEDIA_DIR / "videos"
+REFERENCE_DIR = MEDIA_DIR / "references"
+EVIDENCE_DIR = MEDIA_DIR / "evidence"
+# Optional copy of the SQLite database on persistent storage (see persistence.py). Empty = off.
+DB_BACKUP_PATH = Path(os.environ["FYP_DB_BACKUP_PATH"]).resolve() if os.environ.get("FYP_DB_BACKUP_PATH") else None
+# Shown on each case as the machine that ran the analysis.
+RUNNER_LABEL = os.environ.get("FYP_RUNNER_LABEL", "this server")
 
 # Directories a scraper/adapter may point at with `media_path`. Paths outside
 # these roots are refused, so the API cannot be used to read arbitrary files.

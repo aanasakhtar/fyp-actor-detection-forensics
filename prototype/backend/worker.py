@@ -11,7 +11,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import db
+from . import db, remote_worker, settings
 from .analysis import analyse_video
 
 
@@ -37,23 +37,48 @@ class Worker:
 
     def _loop(self) -> None:
         while not self._stop:
-            job = db.q1("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1")
-            if job is None:
-                self._event.wait(timeout=5)
-                self._event.clear()
-                continue
-            self.run_job(job["id"])
+            remote_worker.requeue_stale()
+            if remote_worker.online():
+                # A GPU worker is connected: it takes the analysis. This server only downloads
+                # pasted links first, so the worker can fetch the file from here.
+                job = db.q1("SELECT j.* FROM jobs j JOIN videos v ON v.id = j.video_id "
+                            "WHERE j.status='queued' AND v.stored_path IS NULL ORDER BY j.id LIMIT 1")
+                if job is not None:
+                    self.fetch_only(job["id"])
+                    continue
+            else:
+                job = db.q1("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1")
+                if job is not None:
+                    self.run_job(job["id"])
+                    continue
+            self._event.wait(timeout=5)
+            self._event.clear()
 
-    def run_job(self, job_id: int) -> None:
+    def _take(self, job_id: int) -> bool:
+        """Mark a queued job as running, unless something else (a GPU worker) took it first."""
+        return bool(db.execute_count("UPDATE jobs SET status='running', started_at=?, error=NULL "
+                                     "WHERE id=? AND status='queued'", (time.time(), job_id)))
+
+    def fetch_only(self, job_id: int) -> None:
+        if not self._take(job_id):
+            return
         job = db.q1("SELECT * FROM jobs WHERE id=?", (job_id,))
         video = db.q1("SELECT * FROM videos WHERE id=?", (job["video_id"],))
-        db.update("jobs", job_id, {"status": "running", "started_at": time.time(), "error": None})
+        video, _ = self._fetch(job_id, job, video)
+        if video is not None:  # fetched: back in the queue for the GPU worker (or this CPU if it goes away)
+            db.execute("UPDATE jobs SET status='queued' WHERE id=? AND status='running'", (job_id,))
+
+    def run_job(self, job_id: int) -> None:
+        if not self._take(job_id):
+            return
+        job = db.q1("SELECT * FROM jobs WHERE id=?", (job_id,))
+        video = db.q1("SELECT * FROM videos WHERE id=?", (job["video_id"],))
 
         def on_update(stages, key, progress):
             db.update("jobs", job_id, {"stages": json.dumps(stages), "stage": key, "progress": float(progress)})
 
         try:
-            prior_stages = None
+            prior_stages = json.loads(job["stages"]) if job["stages"] else None
             if not video["stored_path"]:
                 video, prior_stages = self._fetch(job_id, job, video)
                 if video is None:
@@ -69,6 +94,7 @@ class Worker:
                 a["embeddings"] = [json.loads(r["embedding"]) for r in refs]
                 actors.append(a)
             result = analyse_video(Path(video["stored_path"]), actors, job_id, on_update, prior_stages)
+            result["runner"] = {"kind": "server", "label": settings.RUNNER_LABEL}
             limited = bool(result.get("limitations"))
             db.update("jobs", job_id, {"status": "completed_with_limitations" if limited else "completed",
                                        "result": db.dumps(result), "progress": 1.0, "finished_at": time.time()})

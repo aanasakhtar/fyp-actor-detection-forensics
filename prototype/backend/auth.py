@@ -115,8 +115,8 @@ def check_password(candidate: str) -> bool:
 
 
 def is_protected(path: str) -> bool:
-    if path.startswith("/api/auth/"):
-        return False
+    if path.startswith("/api/auth/") or path.startswith("/api/worker/"):
+        return False  # /api/worker/ checks its own worker token (remote_worker.py)
     return path.startswith("/api/") or path.startswith("/media/") or path in ("/docs", "/redoc", "/openapi.json") \
         or path.startswith("/docs/")
 

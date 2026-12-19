@@ -1,0 +1,10 @@
+# Cloud Build recipe used by deploy_cloud_run.sh: builds deploy/cloud-cpu/Dockerfile from the
+# repository root and pushes it to Artifact Registry. The model downloads happen inside this build.
+steps:
+  - name: gcr.io/cloud-builders/docker
+    args: ["build", "-f", "deploy/cloud-cpu/Dockerfile", "-t", "${_IMAGE}", "."]
+images: ["${_IMAGE}"]
+options:
+  machineType: E2_HIGHCPU_8
+  diskSizeGb: 60
+timeout: 3600s

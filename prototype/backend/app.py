@@ -22,7 +22,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import auth, db, settings
+from . import auth, db, persistence, remote_worker, settings
 from .ingest import (CandidateVideo, IngestError, create_job, register_video, resolve_actor_ids, submit_candidate,
                      submit_link)
 from .models import registry
@@ -31,15 +31,21 @@ from .worker import worker
 @asynccontextmanager
 async def lifespan(_app):
     settings.ensure_dirs()
+    persistence.restore()
     db.init_db(seed=True)
+    persistence.start()
     worker.start()
     # Warm up the light models in the background so the status panel fills in.
     threading.Thread(target=lambda: (registry.ensure("scrfd"), registry.ensure("arcface")), daemon=True).start()
+    if not settings.ENABLE_SKYRA:
+        registry.ensure("skyra")  # only records why it is off, so the Models page says so straight away
     yield
     worker.stop()
+    persistence.stop()
 
 
 app = FastAPI(title="Likeness Monitoring Prototype", version="0.1.0", lifespan=lifespan)
+app.include_router(remote_worker.router)
 
 if auth.ENABLED:
     # Added before CORS so the CORS middleware wraps it: preflights are answered and 401s
@@ -167,7 +173,8 @@ def auth_login(body: LoginIn):
 def models_status():
     return {"components": registry.snapshot(), "thresholds": settings.THRESHOLDS,
             "threshold_sources": settings.THRESHOLD_SOURCES, "gend_backbone": settings.GEND_BACKBONE,
-            "ingest_roots": [str(p) for p in settings.INGEST_ROOTS], "link_fetch": fetch_tools_status()}
+            "ingest_roots": [str(p) for p in settings.INGEST_ROOTS], "link_fetch": fetch_tools_status(),
+            "runner_label": settings.RUNNER_LABEL, "gpu_worker": remote_worker.status()}
 
 
 def fetch_tools_status():

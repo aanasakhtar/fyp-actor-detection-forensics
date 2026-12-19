@@ -208,6 +208,7 @@ async function refreshModelPill() {
     const idle = Object.values(c).filter((x) => x.state === "not_loaded" || x.state === "loading").length;
     const pill = document.getElementById("model-pill");
     pill.textContent = `Models: ${n} ready${idle ? `, ${idle} load on first use` : ""}${bad ? `, ${bad} unavailable` : ""}`;
+    if (cachedModels.gpu_worker?.enabled) pill.textContent += cachedModels.gpu_worker.online ? " · GPU worker online" : " · GPU worker offline";
     if (API_MODE === "static-demo") pill.textContent = `Models: ${bad} unavailable on this static site`;
     pill.style.background = bad ? "#5a2320" : "#26304a";
     pill.onclick = () => (location.hash = "#/system");
@@ -439,6 +440,8 @@ function renderJob(j) {
       <div class="small"><a href="#/monitor">← Monitoring</a></div>
       <h1>Case ${j.id}: ${esc(v.title || v.original_name || v.source_url)}</h1>
       <div class="row tight">${badge("job", j.status)} ${outcomeBadges(r.outcome)} ${badge("review", j.review_status)}</div>
+      ${r.runner ? `<div class="small muted" style="margin-top:4px">Analysed on: <strong>${esc(r.runner.label)}</strong>${r.runner.kind === "gpu_worker" ? " (GPU hand-off)" : ""}</div>` : ""}
+      ${running && cachedModels?.gpu_worker?.enabled ? `<div class="small muted" style="margin-top:4px">${cachedModels.gpu_worker.online ? `GPU worker <strong>${esc(cachedModels.gpu_worker.name)}</strong> is online and takes new analyses.` : "GPU worker offline: this server analyses on its own CPU."}</div>` : ""}
     </div>
     ${!running ? `<button onclick="retryJob(${j.id})">Run again</button>` : ""}</div>
     ${REVIEW_NOTICE}
@@ -469,7 +472,7 @@ function renderJob(j) {
       </div>
       <div>
         <div class="panel"><h2>Processing status</h2>${stageList(j.stages)}
-          ${r.timings ? `<p class="small muted">Run time ${fmt(r.timings.total, 1)} s on this machine.</p>` : ""}</div>
+          ${r.timings ? `<p class="small muted">Run time ${fmt(r.timings.total, 1)} s on ${r.runner ? esc(r.runner.label) : "this machine"}.</p>` : ""}</div>
         ${reviewPanel(j)}
         ${termsPanel(j)}
         <div class="panel"><h2>Video and source</h2>
@@ -845,7 +848,7 @@ async function viewMarketplace() {
 async function viewSystem() {
   const m = await api("/api/system/models");
   cachedModels = m;
-  $app.innerHTML = `<div class="page-head"><div><h1>Models and intake</h1><div class="muted">Which parts of the detection pipeline run on this machine, and how a scraper can submit videos.</div></div></div>
+  $app.innerHTML = `<div class="page-head"><div><h1>Models and intake</h1><div class="muted">Which parts of the detection pipeline run on this server${m.gpu_worker?.enabled ? " and on the GPU worker" : ""}, and how a scraper can submit videos.</div></div></div>
     <div class="grid two">
       <div>${Object.values(m.components).map((c) => `<div class="panel"><div class="row tight"><h2 style="margin:0">${esc(c.stage)}</h2> ${badge("model", c.state)}</div>
         <p class="small">${esc(c.model)}</p>
@@ -855,6 +858,7 @@ async function viewSystem() {
         <div class="row tight" style="margin-top:10px">${c.state === "not_loaded" ? `<button class="small" onclick="loadModel('${c.key}')">Load now</button>` : ""}
           ${c.state === "unavailable" ? `<button class="small" onclick="loadModel('${c.key}', true)">Retry</button>` : ""}</div></div>`).join("")}</div>
       <div>
+        ${m.gpu_worker?.enabled ? gpuWorkerPanel(m.gpu_worker) : ""}
         <div class="panel"><h2>Thresholds in use</h2><dl class="kv small">${Object.entries(m.threshold_sources).map(([k, s]) => `<dt>${esc(k)}</dt><dd>${esc(m.thresholds[k])}<div class="muted">${esc(s)}</div></dd>`).join("")}</dl>
           <p class="small muted">Read from the repository's configs. They are configured operating points, not calibrated accuracy figures.</p></div>
         ${m.link_fetch ? `<div class="panel"><h2>Paste-a-link downloads</h2>
@@ -882,6 +886,16 @@ async function viewSystem() {
           <p class="small muted">Allowed folders: ${m.ingest_roots.map((r) => `<code>${esc(r)}</code>`).join(", ")} (set <code>FYP_INGEST_ROOTS</code>). Full details in <code>prototype/docs/SCRAPER_ADAPTER.md</code>.</p></div>
       </div></div>`;
   if (Object.values(m.components).some((c) => c.state === "loading")) poll(viewSystem, 2000);
+}
+function gpuWorkerPanel(w) {
+  const models = w.models ? Object.values(w.models) : [];
+  return `<div class="panel"><div class="row tight"><h2 style="margin:0">GPU worker</h2> ${w.online ? `<span class="badge ok">online</span>` : `<span class="badge">offline</span>`}</div>
+    <p class="small">${w.online
+      ? `<strong>${esc(w.name)}</strong> was seen ${esc(w.seconds_since_seen)} s ago. New analyses wait for it and run on its GPU.`
+      : `No GPU worker has been seen in the last ${esc(w.online_window_sec)} s${w.name ? ` (last: <strong>${esc(w.name)}</strong>, ${esc(w.seconds_since_seen)} s ago)` : ""}. New analyses run on this server's CPU with the models listed on the left.`}</p>
+    ${models.length ? `<dl class="kv small">${models.map((c) => `<dt>${esc(c.stage)}</dt><dd>${badge("model", c.state)}${c.reason ? ` <span class="muted">${esc(c.reason)}</span>` : ""}</dd>`).join("")}</dl>
+      <p class="small muted">Model status as reported by the worker${w.online ? "" : " when it was last connected"}.</p>` : ""}
+  </div>`;
 }
 window.loadModel = async (k, retry = false) => { await api(`/api/system/models/${k}/load${retry ? "?retry=true" : ""}`, { method: "POST" }); setTimeout(viewSystem, 500); };
 

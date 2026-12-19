@@ -1,0 +1,22 @@
+# Runtime packages for the CPU-only cloud image (torch and torchvision are installed first from the CPU index).
+# Left out on purpose: bitsandbytes, accelerate and qwen-vl-utils (Skyra-RL, GPU only),
+# and the notebook / plotting / dataset packages from the root requirements.txt.
+numpy>=1.23.0,<2.3
+scipy>=1.10.0
+insightface>=0.7.3
+onnxruntime>=1.15.0
+transformers>=4.49.0
+huggingface-hub>=0.25.0
+timm>=0.9.0
+opencv-python-headless>=4.8.0
+pillow>=9.5.0
+pyyaml>=6.0
+tqdm>=4.65.0
+requests>=2.31.0
+scikit-learn>=1.2.0
+# prototype server
+fastapi>=0.110
+uvicorn>=0.29
+python-multipart>=0.0.9
+safetensors>=0.4
+yt-dlp>=2025.11.12

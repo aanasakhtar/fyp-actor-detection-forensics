@@ -170,6 +170,14 @@ def execute(sql: str, params: tuple = ()) -> int:
     return cur.lastrowid
 
 
+def execute_count(sql: str, params: tuple = ()) -> int:
+    """Like execute(), but returns the number of rows changed (for compare-and-set updates)."""
+    c = conn()
+    cur = c.execute(sql, params)
+    c.commit()
+    return cur.rowcount
+
+
 def insert(table: str, data: Dict[str, Any]) -> int:
     cols = ", ".join(data.keys())
     ph = ", ".join("?" for _ in data)
