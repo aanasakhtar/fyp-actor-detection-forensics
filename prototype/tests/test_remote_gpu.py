@@ -288,3 +288,72 @@ def test_temporal_cue_zeroing_matches_training_forward():
     reg.temporal_meta = {"frozen_threshold": 0.9564}
     local_prob, _ = reg.score_temporal_sequence(embs, probs.tolist(), bboxes, ts, qw)
     assert local_prob == pytest.approx(expected_prob, abs=1e-6)
+
+
+def test_nontemporal_gend_escalates_uncertain_to_skyra_and_exits_on_high_score(tmp_path, monkeypatch):
+    """When P3_Temporal_PE is disabled, plain GenD still exits on >decision+margin (0.58) and escalates <=0.58 to Skyra-RL."""
+    import cv2
+    from pipeline.detection.detection_utils import FaceDetection
+    from prototype.backend import analysis, models, settings
+
+    vid = tmp_path / "demo.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (160, 160))
+    for _ in range(10):
+        writer.write(np.full((160, 160, 3), 120, dtype=np.uint8))
+    writer.release()
+
+    kps = np.array([[55, 60], [105, 60], [80, 82], [62, 108], [98, 108]], dtype=np.float32)
+    ref_emb = np.zeros(512, dtype=np.float32)
+    ref_emb[0] = 1.0
+    actors = [{"id": 1, "name": "Demo Actor", "embeddings": [ref_emb.tolist()]}]
+
+    class _FakeSCRFD:
+        def detect_frame(self, img, frame_idx=0, timestamp_sec=0.0):
+            return [FaceDetection(frame_idx, timestamp_sec, np.array([35, 35, 125, 130], dtype=np.float32), 0.95, kps.copy())]
+
+    class _FakeArcFace:
+        def extract_embedding(self, crop):
+            return ref_emb.copy()
+
+    def _run(gend_score: float):
+        skyra_calls = []
+        reg = models.registry
+        reg.scrfd = _FakeSCRFD()
+        reg.arcface = _FakeArcFace()
+        reg.gend = object()
+        reg.temporal_head = None
+        reg.skyra = object()
+        reg.remote_stage1_url = None
+        reg.remote_skyra_url = None
+        for k in ("scrfd", "arcface", "gend", "skyra"):
+            reg.status[k].state = "available"
+        reg.status["temporal_head"].state = "disabled"
+        reg.status["temporal_head"].reason = "Disabled by FYP_DISABLE_TEMPORAL_HEAD=1."
+
+        monkeypatch.setattr(settings, "GEND_BACKBONE", "perception_encoder")
+        monkeypatch.setattr(models.ModelRegistry, "ensure", lambda self, key: self.status[key])
+        monkeypatch.setattr(models.ModelRegistry, "gend_scores", lambda self, crops, batch_size=8: [gend_score] * len(crops))
+
+        def _fake_skyra(self, vp):
+            skyra_calls.append(str(vp))
+            return {"score": 0.95, "verdict": "Fake", "reasoning": "Full-scene artifact.", "artifacts": []}
+
+        monkeypatch.setattr(models.ModelRegistry, "skyra_analyze_video", _fake_skyra)
+        return analysis.analyse_video(vid, actors, 1, lambda *a: None), skyra_calls
+
+    # Case A: clear GenD fake (> 0.55) exits at Stage 1 and skips Skyra-RL
+    res_hi, calls_hi = _run(0.78)
+    assert calls_hi == []
+    alt_hi = res_hi["tracks"][0]["alteration"]
+    assert alt_hi["status"] == "possible_alteration"
+    assert alt_hi["decided_by"] == "Stage1_GenD (perception_encoder)"
+
+    # Case B: low-confidence/uncertain GenD (<= 0.55) escalates to Skyra-RL and rescues fake
+    res_lo, calls_lo = _run(0.30)
+    assert len(calls_lo) == 1
+    alt_lo = res_lo["tracks"][0]["alteration"]
+    assert alt_lo["status"] == "possible_alteration"
+    assert alt_lo["decided_by"] == "Stage2_Skyra_Rescue"
+    assert "-> Skyra-RL" in alt_lo["method"]
+    expected_thr_hi = float(settings.THRESHOLDS["alteration_decision"]) + float(settings.THRESHOLDS["alteration_uncertainty_margin"])
+    assert alt_lo["stage1_threshold"] == pytest.approx(expected_thr_hi)

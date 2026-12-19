@@ -387,8 +387,6 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
         else:
             th = registry.ensure("temporal_head")
             use_temporal = (th.state == "available")
-            if not use_temporal and th.state in ("unavailable", "disabled") and th.reason:
-                limitations.append(f"Temporal head ({th.state}): {th.reason} Falling back to frame-averaged GenD.")
             scale = float(settings.GEND_CFG["preprocessing"]["bbox_expansion_factor"])
             # GenD_PE_L expects native 336x336 crops (matching Phase A training: pe_model.get_target_size()).
             size = (
@@ -455,14 +453,18 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
                         }
                     else:
                         agg = aggregate(scores)
+                        s1_status = alteration_label(agg)
+                        thr_hi = float(T["alteration_decision"]) + float(T["alteration_uncertainty_margin"])
+                        escalate = bool(s1_status != "possible_alteration")
                         t["alteration"] = {
-                            "status": alteration_label(agg),
+                            "status": s1_status,
                             "score": round(agg, 4) if agg is not None else None,
                             "threshold": round(float(T["alteration_decision"]), 4),
+                            "escalation_threshold": round(thr_hi, 4),
                             "method": f"GenD ({settings.GEND_BACKBONE})",
                             "aggregation": f"{T['alteration_aggregation']} (remote GPU)",
-                            "escalated_to_stage2": False,
-                            "decided_by": f"Stage1_GenD ({settings.GEND_BACKBONE})",
+                            "escalated_to_stage2": escalate,
+                            "decided_by": f"Stage1_GenD ({settings.GEND_BACKBONE})" if not escalate else "Pending_Stage2_Skyra",
                             "frame_scores": [{"timestamp_sec": d["timestamp_sec"], "score": d["manipulation_score"]} for d in used],
                             "reason": None,
                         }
@@ -504,14 +506,18 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
                         d["manipulation_score"] = round(s, 4)
                         d["gend_crop"] = c
                     agg = aggregate(scores)
+                    s1_status = alteration_label(agg)
+                    thr_hi = float(T["alteration_decision"]) + float(T["alteration_uncertainty_margin"])
+                    escalate = bool(s1_status != "possible_alteration")
                     t["alteration"] = {
-                        "status": alteration_label(agg),
+                        "status": s1_status,
                         "score": round(agg, 4) if agg is not None else None,
                         "threshold": round(float(T["alteration_decision"]), 4),
+                        "escalation_threshold": round(thr_hi, 4),
                         "method": f"GenD ({settings.GEND_BACKBONE})",
                         "aggregation": T["alteration_aggregation"],
-                        "escalated_to_stage2": False,
-                        "decided_by": f"Stage1_GenD ({settings.GEND_BACKBONE})",
+                        "escalated_to_stage2": escalate,
+                        "decided_by": f"Stage1_GenD ({settings.GEND_BACKBONE})" if not escalate else "Pending_Stage2_Skyra",
                         "frame_scores": [{"timestamp_sec": d["timestamp_sec"], "score": d["manipulation_score"]} for d in used],
                         "reason": None,
                     }
@@ -535,8 +541,9 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
     stage2_video_result: Optional[Dict[str, Any]] = None
 
     if not escalated_tracks and not no_face_escalation:
-        has_s1_exit = any(t["alteration"].get("decided_by") == "Stage1_P3_Temporal_PE" for t in candidates)
-        msg_s2 = ("Stage-1 P3_Temporal_PE exited with high confidence (Stage-2 GPU compute saved)."
+        has_s1_exit = any(str(t["alteration"].get("decided_by", "")).startswith("Stage1_") for t in candidates)
+        s1_label = "P3_Temporal_PE" if any(t["alteration"].get("method") == "P3_Temporal_PE" for t in candidates) else f"GenD ({settings.GEND_BACKBONE})"
+        msg_s2 = (f"Stage-1 {s1_label} exited with high confidence (Stage-2 GPU compute saved)."
                   if has_s1_exit else "No track required Stage-2 escalation.")
         st.set("stage2", "skipped", msg_s2, 0.90)
     else:
@@ -582,7 +589,16 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
                     last_comb = None
                     for t in escalated_tracks:
                         p_s1 = float(t["alteration"]["score"]) if t["alteration"].get("score") is not None else 0.0
-                        t_s1 = float(t["alteration"].get("threshold", T["stage1_temporal_threshold"]))
+                        s1_method = t["alteration"].get("method") or "Stage1"
+                        if s1_method == "P3_Temporal_PE":
+                            t_s1 = float(t["alteration"].get("threshold", T["stage1_temporal_threshold"]))
+                        else:
+                            t_s1 = float(
+                                t["alteration"].get(
+                                    "escalation_threshold",
+                                    float(T["alteration_decision"]) + float(T["alteration_uncertainty_margin"]),
+                                )
+                            )
                         comb = combine_cascade_prediction(
                             p_stage1=p_s1,
                             t_stage1=t_s1,
@@ -600,7 +616,7 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
                             "score": round(float(comb["cascade_score"]), 4),
                             "threshold": round(t_sky, 4),
                             "status": "possible_alteration" if comb["cascade_pred"] == 1 else "no_alteration_indicated",
-                            "method": "P3_Temporal_PE -> Skyra-RL",
+                            "method": f"{s1_method} -> Skyra-RL",
                             "decided_by": comb["decided_by"],
                             "skyra_score": round(float(sky_out["score"]), 4),
                             "skyra_verdict": sky_out["verdict"],
