@@ -140,6 +140,7 @@ async function refreshModelPill() {
     const bad = Object.values(c).filter((x) => x.state === "unavailable" || x.state === "disabled").length;
     const idle = Object.values(c).filter((x) => x.state === "not_loaded" || x.state === "loading").length;
     const pill = document.getElementById("model-pill");
+    if (!pill) return;
     pill.textContent = `Models: ${n} ready${idle ? `, ${idle} load on first use` : ""}${bad ? `, ${bad} unavailable` : ""}`;
     if (API_MODE === "static-demo") pill.textContent = `Models: ${bad} unavailable on this static site`;
     pill.style.background = bad ? "#5a2320" : "#26304a";
@@ -779,13 +780,18 @@ async function viewSystem() {
   cachedModels = m;
   $app.innerHTML = `<div class="page-head"><div><h1>Models and intake</h1><div class="muted">Which parts of the detection pipeline run on this machine, and how a scraper can submit videos.</div></div></div>
     <div class="grid two">
-      <div>${Object.values(m.components).map((c) => `<div class="panel"><div class="row tight"><h2 style="margin:0">${esc(c.stage)}</h2> ${badge("model", c.state)}</div>
+      <div>${Object.values(m.components).map((c) => {
+        const stageOnly = c.key === "temporal_head" || c.key === "skyra";
+        const stageLabel = c.key === "temporal_head" ? "Stage 1" : "Stage 2";
+        const statusBadge = stageOnly ? `<span class="badge accent">${stageLabel}</span>` : badge("model", c.state);
+        return `<div class="panel"><div class="row tight"><h2 style="margin:0">${esc(c.stage)}</h2> ${statusBadge}</div>
         <p class="small">${esc(c.model)}</p>
-        ${c.reason ? `<div class="notice error small">${esc(c.reason)}</div>` : ""}
+        ${!stageOnly && c.reason ? `<div class="notice error small">${esc(c.reason)}</div>` : ""}
         ${c.details && Object.keys(c.details).length ? `<details class="small"><summary>Details</summary><pre class="mono" style="white-space:pre-wrap">${esc(JSON.stringify(c.details, null, 2))}</pre></details>` : ""}
         <div class="small muted">Needs: ${c.requirements.map(esc).join("; ")}</div>
-        <div class="row tight" style="margin-top:10px">${c.state === "not_loaded" ? `<button class="small" onclick="loadModel('${c.key}')">Load now</button>` : ""}
-          ${c.state === "unavailable" ? `<button class="small" onclick="loadModel('${c.key}', true)">Retry</button>` : ""}</div></div>`).join("")}</div>
+        ${!stageOnly ? `<div class="row tight" style="margin-top:10px">${c.state === "not_loaded" ? `<button class="small" onclick="loadModel('${c.key}')">Load now</button>` : ""}
+          ${c.state === "unavailable" ? `<button class="small" onclick="loadModel('${c.key}', true)">Retry</button>` : ""}</div>` : ""}</div>`;
+      }).join("")}</div>
       <div>
         <div class="panel"><h2>Thresholds in use</h2><dl class="kv small">${Object.entries(m.threshold_sources).map(([k, s]) => `<dt>${esc(k)}</dt><dd>${esc(m.thresholds[k])}<div class="muted">${esc(s)}</div></dd>`).join("")}</dl>
           <p class="small muted">Read from the repository's configs. They are configured operating points, not calibrated accuracy figures.</p></div>
