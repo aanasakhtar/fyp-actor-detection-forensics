@@ -19,4 +19,4 @@ fastapi>=0.110
 uvicorn>=0.29
 python-multipart>=0.0.9
 safetensors>=0.4
-yt-dlp>=2025.11.12
+yt-dlp[default]>=2025.11.12   # [default] adds yt-dlp-ejs for YouTube (also needs Deno)

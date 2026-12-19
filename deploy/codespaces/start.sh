@@ -11,6 +11,21 @@ DATA="${FYP_DATA_DIR:-$REPO/prototype/data}"
 mkdir -p "$DATA"
 chmod 700 "$DATA"
 
+# Paste-a-link: yt-dlp needs a current release, its EJS add-on and a JavaScript runtime (Deno) for YouTube.
+if [[ ! -x "$HOME/.deno/bin/deno" ]] && ! command -v deno >/dev/null 2>&1; then
+  echo "Installing Deno for yt-dlp..."
+  python3 - <<'PY' || echo "Deno install failed; YouTube links may not work."
+import io, os, urllib.request, zipfile
+url = "https://github.com/denoland/deno/releases/latest/download/deno-x86_64-unknown-linux-gnu.zip"
+d = os.path.expanduser("~/.deno/bin")
+os.makedirs(d, exist_ok=True)
+zipfile.ZipFile(io.BytesIO(urllib.request.urlopen(url, timeout=300).read())).extract("deno", d)
+os.chmod(os.path.join(d, "deno"), 0o755)
+PY
+fi
+export PATH="$HOME/.deno/bin:$HOME/.local/bin:$PATH"
+pip install --user -q --disable-pip-version-check -U "yt-dlp[default]" || echo "Could not update yt-dlp."
+
 # Access password and GPU worker token: Codespaces secrets win; otherwise generate once and keep in the data folder.
 secret() {  # name, file, length
   local name="$1" file="$DATA/$2"
