@@ -64,6 +64,7 @@ VERSION = "1"
 session = requests.Session()
 session.headers["Authorization"] = f"Bearer {TOKEN}"
 current_job = {"id": None}
+connected = [False]
 stop = threading.Event()
 
 
@@ -71,13 +72,25 @@ def log(msg: str) -> None:
     print(time.strftime("%H:%M:%S"), msg, flush=True)
 
 
+class ServerUnavailable(Exception):
+    """The address answered, but not as the prototype (e.g. a stopped codespace or a private port)."""
+
+
+def _from_prototype(r) -> bool:
+    return r.headers.get("content-type", "").startswith("application/json") or r.status_code in (204,)
+
+
 def call(method: str, path: str, **kw):
     kw.setdefault("timeout", 60)
+    kw.setdefault("allow_redirects", False)  # a private codespace port redirects to a GitHub sign-in page
     r = session.request(method, SERVER + path, **kw)
-    if r.status_code == 401:
-        sys.exit("The server refused the worker token (401). Check FYP_WORKER_TOKEN.")
-    if r.status_code == 404 and path.startswith("/api/worker"):
-        sys.exit("The server has no worker hand-off (404). Set FYP_WORKER_TOKEN on the server too.")
+    if r.status_code in (401, 404) and _from_prototype(r):
+        if r.status_code == 401:
+            sys.exit("The server refused the worker token (401). Check FYP_WORKER_TOKEN.")
+        if path.startswith("/api/worker"):
+            sys.exit("The server has no worker hand-off (404). Set FYP_WORKER_TOKEN on the server too.")
+    if r.status_code >= 300 and not _from_prototype(r) and not kw.get("stream"):
+        raise ServerUnavailable(f"HTTP {r.status_code} from {SERVER} (server stopped, port private, or starting up)")
     return r
 
 
@@ -112,7 +125,8 @@ def run(job: dict) -> None:
     name = job["video"].get("original_name") or "video.mp4"
     video_path = work / ("input" + (Path(name).suffix or ".mp4"))
     with call("GET", job["video_url"], params={"worker": args.name}, stream=True, timeout=300) as r:
-        r.raise_for_status()
+        if r.status_code != 200:
+            raise ServerUnavailable(f"video download answered HTTP {r.status_code}")
         with open(video_path, "wb") as f:
             shutil.copyfileobj(r.raw, f, length=1 << 20)
 
@@ -167,13 +181,15 @@ def run(job: dict) -> None:
 def main() -> None:
     log(f"GPU worker '{args.name}' for {SERVER}; scratch {SCRATCH}")
     load_models()
-    call("POST", "/api/worker/heartbeat", json=hello()).raise_for_status()
     threading.Thread(target=heartbeat_loop, daemon=True).start()
-    log("connected; waiting for jobs (Ctrl+C to stop; the server then analyses on its own CPU)")
+    log("models loaded; polling the server for jobs (Ctrl+C to stop; the server then analyses on its own CPU)")
     try:
         while True:
             try:
                 r = call("POST", "/api/worker/claim", json=hello())
+                if not connected[0]:
+                    connected[0] = True
+                    log("connected; waiting for jobs")
                 if r.status_code == 204:
                     time.sleep(args.poll)
                     continue
@@ -183,6 +199,11 @@ def main() -> None:
                     return
             except SystemExit:
                 raise
+            except (ServerUnavailable, requests.ConnectionError, requests.Timeout) as e:
+                # Keep waiting: a codespace that stopped comes back at the same address.
+                connected[0] = False
+                log(f"server not reachable, retrying in 30 s: {e}")
+                time.sleep(30)
             except Exception as e:
                 log(f"error: {type(e).__name__}: {e}")
                 time.sleep(max(args.poll, 10))
