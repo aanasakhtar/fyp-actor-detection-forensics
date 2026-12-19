@@ -104,7 +104,7 @@ const LABELS = {
   },
   job: {
     queued: ["Queued", ""], running: ["Processing", "accent"], completed: ["Completed", "ok"],
-    completed_with_limitations: ["Completed with limitations", "warn"], failed: ["Failed", "match"],
+    completed_with_limitations: ["Completed", "ok"], failed: ["Failed", "match"],
   },
   review: {
     unreviewed: ["Not reviewed", ""], follow_up: ["Marked for follow-up", "warn"],
