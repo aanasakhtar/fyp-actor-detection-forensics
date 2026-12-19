@@ -160,12 +160,35 @@ upload date, length and view count are filled in from the platform when the form
 Only fetch videos you are permitted to process for this research. A failed download marks the case as failed with
 the reason, and no findings are shown. **Run again** retries the download.
 
+## Remote Kaggle GPU Mode (`FYP_REMOTE_GPU_URL`)
+
+On a CPU-only laptop, you can run the `prototype/` UI, YouTube paste-a-link (`yt-dlp`), local video uploads, and
+lightweight `SCRFD + ArcFace` locally while offloading **both** heavy stages (`GenD PE-L + P3_Temporal_PE` and
+`Skyra-RL`) to a Kaggle **T4 / T4 x2** interactive session behind a free `cloudflared` HTTPS tunnel:
+
+1. Open `notebooks/kaggle_remote_gpu_server.ipynb` on Kaggle (Accelerator = **GPU T4 x2** or **GPU T4**, Internet = **ON**), attach your dataset containing `p3_temporal_pe.pt` (e.g. `phase-a-100x-outputs`), and run Cells 1–4 in an **Interactive Draft Session**.
+2. Copy the printed `https://*.trycloudflare.com` URL and API key, then start the local prototype in PowerShell:
+
+```powershell
+$env:FYP_REMOTE_GPU_URL = "https://<your-tunnel>.trycloudflare.com"
+$env:FYP_REMOTE_API_KEY = "<printed-key>"
+D:\CondaEnvs\fyp\python.exe -m uvicorn prototype.backend.app:app --host 127.0.0.1 --port 8000
+```
+
+YouTube downloads stay on your laptop IP (avoiding Kaggle datacenter bot blocks), while Stage-1 and Stage-2 GPU
+inference run on Kaggle. See `scripts/remote_forensics_server.py` for standalone server flags (`--skip-stage1`,
+`--skip-stage2`, `--skyra-max-tokens`).
+
 ## Settings (environment variables)
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `FYP_DATA_DIR` | `prototype/data` | SQLite database, uploaded videos, reference photos, evidence images |
 | `FYP_INGEST_ROOTS` | `prototype/data/incoming` | Folders a scraper may reference with `media_path` (`:`-separated on Linux/macOS, `;` on Windows) |
+| `FYP_REMOTE_GPU_URL` | unset | HTTPS URL of `scripts/remote_forensics_server.py` to offload BOTH Stage 1 & Stage 2 to a remote GPU (e.g. Kaggle T4). Override individually with `FYP_STAGE1_API_URL` / `FYP_SKYRA_API_URL` |
+| `FYP_REMOTE_API_KEY` | unset | Optional shared secret sent as `X-API-Key` to the remote GPU server |
+| `FYP_REMOTE_STAGE1_TIMEOUT` | `120` | Request timeout in seconds for remote `/stage1/score` |
+| `FYP_REMOTE_SKYRA_TIMEOUT` | `300` | Request timeout in seconds for remote `/stage2/skyra` |
 | `FYP_GEND_BACKBONE` | `perception_encoder` if `weights/p3_temporal_pe.pt` exists, else `clip_vit_l14` | GenD backbone (`dinov3_vitl16` / `dinov3` is explicitly blocked) |
 | `FYP_GEND_DEVICE` | auto (cuda, then mps, then cpu) | Force e.g. `cpu` |
 | `FYP_DISABLE_GEND` | `0` | `1` skips Stage-1 GenD (useful on low-disk laptops); shown as `disabled`, never as a score |

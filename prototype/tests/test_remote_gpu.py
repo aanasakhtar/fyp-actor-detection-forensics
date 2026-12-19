@@ -1,0 +1,240 @@
+"""
+Tests for the Remote GPU Forensics Server (`scripts/remote_forensics_server.py`)
+and remote GPU client integration in `prototype/backend/models.py` + `analysis.py`.
+"""
+
+from __future__ import annotations
+
+import base64
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+from fastapi.testclient import TestClient
+
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+if str(REPO_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT / "src"))
+
+from scripts.remote_forensics_server import ForensicsServerState, create_app  # noqa: E402
+from pipeline.forensics.stage1_heads import TemporalConsistencyHead  # noqa: E402
+
+
+class _StubGenD:
+    def __init__(self, probs_per_call):
+        self.probs_per_call = probs_per_call
+        self.device = torch.device("cpu")
+        self.model = object()
+
+    def extract_embeddings_and_probs(self, crops, batch_size=8):
+        n = len(crops)
+        embs = np.full((n, 16), 0.25, dtype=np.float32)
+        probs = [float(self.probs_per_call(i, n)) for i in range(n)]
+        return embs, probs
+
+
+class _StubSkyra:
+    def __init__(self, payload):
+        self.payload = payload
+        self.model = object()
+        self.calls = 0
+
+    def predict_video(self, video_path: str):
+        self.calls += 1
+        assert Path(video_path).exists()
+        return dict(self.payload)
+
+
+def _encode_dummy_jpeg() -> str:
+    import cv2
+
+    img = np.full((64, 64, 3), 128, dtype=np.uint8)
+    ok, buf = cv2.imencode(".jpg", img, [int(cv2.IMWRITE_JPEG_QUALITY), 90])
+    assert ok
+    return base64.b64encode(buf.tobytes()).decode("ascii")
+
+
+def _build_stub_server(
+    api_key: str = "test-secret",
+    s1_prob: float = 0.20,
+    skyra_payload=None,
+    high_s1_logit: float | None = None,
+):
+    state = ForensicsServerState()
+    state.gpu_info = {"cuda_available": True, "device_count": 1, "gpu": "Tesla T4 (stub)"}
+    state.gend_backbone = "perception_encoder"
+    state.gend_repo = "yermandy/GenD_PE_L"
+    state.gend = _StubGenD(lambda i, n: s1_prob)
+
+    head = TemporalConsistencyHead(emb_dim=16, cue_dim=11, num_prior_logits=1, d_model=32)
+    with torch.no_grad():
+        for p in head.parameters():
+            p.zero_()
+        if high_s1_logit is not None:
+            head.prior_skip.bias.fill_(high_s1_logit)
+    head.eval()
+    state.temporal_head = head
+    state.temporal_meta = {"arch": "TemporalConsistencyHead", "frozen_threshold": 0.9564, "epoch": 1}
+
+    skyra = _StubSkyra(
+        skyra_payload
+        if skyra_payload is not None
+        else {
+            "score": 0.95,
+            "verdict": "Fake",
+            "reasoning": "Synthetic hand morphing detected across frames.",
+            "artifacts": [{"type": "Shape Distortion", "time": "[1, 3]", "bbox": "[10, 10, 50, 50]"}],
+        }
+    )
+    state.skyra = skyra
+    app = create_app(state=state, api_key=api_key)
+    return app, state, skyra
+
+
+def test_remote_server_health_and_api_key_auth():
+    app, _, _ = _build_stub_server(api_key="my-secret")
+    client = TestClient(app)
+
+    h = client.get("/health")
+    assert h.status_code == 200
+    body = h.json()
+    assert body["stage1"]["available"] is True
+    assert body["stage1"]["temporal_head"] is True
+    assert body["stage2"]["available"] is True
+    assert body["gpu"] == "Tesla T4 (stub)"
+
+    b64 = _encode_dummy_jpeg()
+    # Missing key -> 401
+    r_missing = client.post("/stage1/score", json={"crops_jpeg_b64": [b64]})
+    assert r_missing.status_code == 401
+    # Wrong key -> 401
+    r_wrong = client.post("/stage1/score", json={"crops_jpeg_b64": [b64]}, headers={"X-API-Key": "nope"})
+    assert r_wrong.status_code == 401
+    # Valid key -> 200
+    r_ok = client.post(
+        "/stage1/score",
+        json={
+            "crops_jpeg_b64": [b64, b64],
+            "bboxes": [[0.2, 0.2, 0.4, 0.5], [0.21, 0.2, 0.4, 0.5]],
+            "timestamps": [0.0, 0.5],
+            "quality_weights": [0.9, 0.85],
+            "use_temporal": True,
+        },
+        headers={"X-API-Key": "my-secret"},
+    )
+    assert r_ok.status_code == 200
+    out = r_ok.json()
+    assert len(out["frame_scores"]) == 2
+    assert out["used_temporal"] is True
+    assert 0.0 <= out["temporal_score"] <= 1.0
+    assert out["threshold"] == pytest.approx(0.9564)
+
+
+def test_remote_server_skyra_upload_and_error_returns_502():
+    app, _, skyra = _build_stub_server(api_key="k1")
+    client = TestClient(app)
+
+    r_ok = client.post(
+        "/stage2/skyra",
+        files={"file": ("clip.mp4", b"fake-mp4-bytes", "video/mp4")},
+        headers={"X-API-Key": "k1"},
+    )
+    assert r_ok.status_code == 200
+    data = r_ok.json()
+    assert data["verdict"] == "Fake"
+    assert data["score"] == pytest.approx(0.95)
+    assert len(data["artifacts"]) == 1
+    assert skyra.calls == 1
+
+    # When Skyra returns Error / 0.50 placeholder, server must return 502
+    app_err, _, _ = _build_stub_server(
+        api_key="k1",
+        skyra_payload={"score": 0.50, "verdict": "Error", "reasoning": "CUDA OOM", "artifacts": []},
+    )
+    client_err = TestClient(app_err)
+    r_err = client_err.post(
+        "/stage2/skyra",
+        files={"file": ("clip.mp4", b"fake-mp4-bytes", "video/mp4")},
+        headers={"X-API-Key": "k1"},
+    )
+    assert r_err.status_code == 502
+    assert "no usable verdict" in r_err.text
+
+
+def _patch_requests_to_testclient(monkeypatch, client: TestClient, base_url: str):
+    import requests as real_requests
+
+    def _route_path(url: str) -> str:
+        assert url.startswith(base_url)
+        return url[len(base_url):]
+
+    def fake_get(url, headers=None, timeout=None):
+        return client.get(_route_path(url), headers=headers)
+
+    def fake_post(url, json=None, files=None, headers=None, timeout=None):
+        return client.post(_route_path(url), json=json, files=files, headers=headers)
+
+    monkeypatch.setattr(real_requests, "get", fake_get)
+    monkeypatch.setattr(real_requests, "post", fake_post)
+
+
+def test_prototype_registry_and_cascade_use_remote_gpu_server(monkeypatch, tmp_path):
+    from prototype.backend import models, settings
+
+    base_url = "https://mock-kaggle.trycloudflare.com"
+    monkeypatch.setattr(settings, "REMOTE_STAGE1_URL", base_url)
+    monkeypatch.setattr(settings, "REMOTE_SKYRA_URL", base_url)
+    monkeypatch.setattr(settings, "REMOTE_API_KEY", "secret-123")
+    monkeypatch.setattr(settings, "GEND_BACKBONE", "perception_encoder")
+    monkeypatch.setattr(settings, "DISABLE_GEND", False)
+    monkeypatch.setattr(settings, "DISABLE_TEMPORAL_HEAD", False)
+    monkeypatch.setattr(settings, "ENABLE_SKYRA", False)  # remote URL should work without local CUDA flag
+
+    app_exit, _, skyra_exit = _build_stub_server(api_key="secret-123", s1_prob=0.99, high_s1_logit=5.0)
+    client_exit = TestClient(app_exit)
+    _patch_requests_to_testclient(monkeypatch, client_exit, base_url)
+
+    reg = models.ModelRegistry()
+    st_g = reg.ensure("gend")
+    st_t = reg.ensure("temporal_head")
+    st_s = reg.ensure("skyra")
+
+    assert st_g.state == "available" and st_g.details["mode"] == "remote_gpu"
+    assert st_t.state == "available" and st_t.details["mode"] == "remote_gpu"
+    assert st_s.state == "available" and st_s.details["mode"] == "remote_gpu"
+
+    # Test Stage-1 remote score (early exit >= 0.9564)
+    dummy_crop = np.full((64, 64, 3), 120, dtype=np.uint8)
+    s1_out = reg.remote_stage1_score([dummy_crop, dummy_crop], [[0.1, 0.1, 0.5, 0.5]] * 2, [0.0, 0.5], [0.9, 0.9])
+    assert s1_out["used_temporal"] is True
+    assert s1_out["temporal_score"] >= 0.9564
+    assert skyra_exit.calls == 0
+
+    # Test Stage-2 remote call (fake clip rescue)
+    vid = tmp_path / "sample.mp4"
+    vid.write_bytes(b"video-content")
+    s2_out = reg.skyra_analyze_video(vid)
+    assert s2_out["verdict"] == "Fake"
+    assert s2_out["score"] == pytest.approx(0.95)
+    assert skyra_exit.calls == 1
+
+    # Test remote 502 raises SkyraInferenceError cleanly
+    app_fail, _, _ = _build_stub_server(
+        api_key="secret-123",
+        skyra_payload={"score": 0.50, "verdict": "Error", "reasoning": "OOM", "artifacts": []},
+    )
+    _patch_requests_to_testclient(monkeypatch, TestClient(app_fail), base_url)
+    with pytest.raises(models.SkyraInferenceError):
+        reg.skyra_analyze_video(vid)
+
+
+def test_remote_server_blocks_dinov3():
+    state = ForensicsServerState()
+    state.load_stage1(backbone="dinov3_vitl16")
+    assert state.gend is None
+    assert "explicitly blocked" in (state.stage1_error or "").lower()

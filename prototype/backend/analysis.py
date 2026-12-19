@@ -413,7 +413,55 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
                     timestamps.append(float(d["timestamp_sec"]))
                     q_weights.append(float(compute_frame_quality_weight(frame, np.asarray(d["bbox"], dtype=np.float32), float(d["det_conf"]), d["landmarks"])))
 
-                if use_temporal and crops:
+                if registry.remote_stage1_url and crops:
+                    remote_out = registry.remote_stage1_score(
+                        crops_bgr=crops,
+                        bboxes=norm_bboxes,
+                        timestamps=timestamps,
+                        quality_weights=q_weights,
+                        use_temporal=use_temporal,
+                    )
+                    scores = remote_out["frame_scores"]
+                    for d, s, c in zip(used, scores, crops):
+                        d["manipulation_score"] = round(s, 4)
+                        d["gend_crop"] = c
+                    if remote_out["used_temporal"] and remote_out["temporal_score"] is not None:
+                        p_s1 = float(remote_out["temporal_score"])
+                        t_s1 = float(remote_out["threshold"])
+                        raw_agg = aggregate(scores)
+                        escalate = bool(p_s1 < t_s1)
+                        if not escalate:
+                            s1_status = "possible_alteration"
+                        elif p_s1 >= max(0.0, t_s1 - 0.15):
+                            s1_status = "uncertain"
+                        else:
+                            s1_status = "no_alteration_indicated"
+                        t["alteration"] = {
+                            "status": s1_status,
+                            "score": round(p_s1, 4),
+                            "raw_gend_score": round(raw_agg, 4) if raw_agg is not None else None,
+                            "threshold": round(t_s1, 4),
+                            "method": "P3_Temporal_PE",
+                            "aggregation": "P3_Temporal_PE BiGRU (remote GPU)",
+                            "escalated_to_stage2": escalate,
+                            "decided_by": "Stage1_P3_Temporal_PE" if not escalate else "Pending_Stage2_Skyra",
+                            "frame_scores": [{"timestamp_sec": d["timestamp_sec"], "score": d["manipulation_score"]} for d in used],
+                            "reason": None,
+                        }
+                    else:
+                        agg = aggregate(scores)
+                        t["alteration"] = {
+                            "status": alteration_label(agg),
+                            "score": round(agg, 4) if agg is not None else None,
+                            "threshold": round(float(T["alteration_decision"]), 4),
+                            "method": f"GenD ({settings.GEND_BACKBONE})",
+                            "aggregation": f"{T['alteration_aggregation']} (remote GPU)",
+                            "escalated_to_stage2": False,
+                            "decided_by": f"Stage1_GenD ({settings.GEND_BACKBONE})",
+                            "frame_scores": [{"timestamp_sec": d["timestamp_sec"], "score": d["manipulation_score"]} for d in used],
+                            "reason": None,
+                        }
+                elif use_temporal and crops:
                     pe_embs, scores = registry.gend_embeddings_and_scores(crops)
                     p_s1, t_s1 = registry.score_temporal_sequence(
                         pe_embs=pe_embs,

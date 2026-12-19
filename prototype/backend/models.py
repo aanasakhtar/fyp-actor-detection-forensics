@@ -125,6 +125,19 @@ class ModelRegistry:
         self.temporal_head = None
         self.temporal_meta: Dict[str, Any] = {}
         self.skyra = None
+        self.remote_stage1_url: Optional[str] = None
+        self.remote_stage1_meta: Dict[str, Any] = {}
+        self.remote_skyra_url: Optional[str] = None
+
+    @staticmethod
+    def _remote_headers() -> Dict[str, str]:
+        return {"X-API-Key": settings.REMOTE_API_KEY} if settings.REMOTE_API_KEY else {}
+
+    def _fetch_remote_health(self, base_url: str) -> Dict[str, Any]:
+        import requests
+        r = requests.get(f"{base_url}/health", headers=self._remote_headers(), timeout=15)
+        r.raise_for_status()
+        return r.json()
 
     # ------------------------------------------------------------------ GenD helpers
     @staticmethod
@@ -161,8 +174,13 @@ class ModelRegistry:
             st = self.status[key]
             st.state, st.reason, st.details = "not_loaded", None, {}
             setattr(self, key, None)
-            if key == "temporal_head":
+            if key == "gend":
+                self.remote_stage1_url = None
+            elif key == "temporal_head":
                 self.temporal_meta = {}
+                self.remote_stage1_meta = {}
+            elif key == "skyra":
+                self.remote_skyra_url = None
 
     # ------------------------------------------------------------------ loaders
     def _load_scrfd(self, st: ComponentStatus) -> None:
@@ -225,6 +243,29 @@ class ModelRegistry:
             return
         if settings.DISABLE_GEND:
             st.state, st.reason = "disabled", "Disabled by FYP_DISABLE_GEND=1."
+            return
+        if settings.REMOTE_STAGE1_URL:
+            try:
+                health = self._fetch_remote_health(settings.REMOTE_STAGE1_URL)
+            except Exception as e:
+                st.state = "unavailable"
+                st.reason = f"Remote Stage-1 server unreachable at '{settings.REMOTE_STAGE1_URL}' ({type(e).__name__}: {e})."
+                return
+            s1 = health.get("stage1") or {}
+            if not s1.get("available"):
+                st.state = "unavailable"
+                st.reason = s1.get("error") or f"Remote server at '{settings.REMOTE_STAGE1_URL}' has no Stage-1 GenD model loaded."
+                return
+            self.remote_stage1_url = settings.REMOTE_STAGE1_URL
+            st.details.update({
+                "mode": "remote_gpu",
+                "endpoint": settings.REMOTE_STAGE1_URL,
+                "gpu": health.get("gpu", "unknown"),
+                "hf_repo": s1.get("gend_repo"),
+                "backbone": s1.get("backbone"),
+                "decision_threshold": settings.THRESHOLDS["alteration_decision"],
+            })
+            st.state = "available"
             return
         repo = self._gend_repo()
         if repo is None:
@@ -292,6 +333,32 @@ class ModelRegistry:
         if settings.DISABLE_TEMPORAL_HEAD:
             st.state, st.reason = "disabled", "Disabled by FYP_DISABLE_TEMPORAL_HEAD=1."
             return
+        if settings.REMOTE_STAGE1_URL:
+            try:
+                health = self._fetch_remote_health(settings.REMOTE_STAGE1_URL)
+            except Exception as e:
+                st.state = "unavailable"
+                st.reason = f"Remote Stage-1 server unreachable at '{settings.REMOTE_STAGE1_URL}' ({type(e).__name__}: {e})."
+                return
+            s1 = health.get("stage1") or {}
+            if not (s1.get("available") and s1.get("temporal_head")):
+                st.state = "unavailable"
+                st.reason = s1.get("temporal_error") or "Remote GPU server does not have P3_Temporal_PE loaded."
+                return
+            t_star = float(s1.get("frozen_threshold", 0.9564))
+            settings.THRESHOLDS["stage1_temporal_threshold"] = round(t_star, 4)
+            self.remote_stage1_url = settings.REMOTE_STAGE1_URL
+            self.remote_stage1_meta = dict(s1)
+            st.details.update({
+                "mode": "remote_gpu",
+                "endpoint": settings.REMOTE_STAGE1_URL,
+                "gpu": health.get("gpu", "unknown"),
+                "arch": s1.get("arch", "TemporalConsistencyHead"),
+                "epoch": s1.get("epoch"),
+                "frozen_threshold": round(t_star, 5),
+            })
+            st.state = "available"
+            return
         if settings.GEND_BACKBONE.lower().strip() != "perception_encoder":
             st.state = "unavailable"
             st.reason = (f"P3_Temporal_PE requires FYP_GEND_BACKBONE=perception_encoder "
@@ -347,6 +414,31 @@ class ModelRegistry:
         st.state = "available"
 
     def _load_skyra(self, st: ComponentStatus) -> None:
+        if settings.REMOTE_SKYRA_URL and os.environ.get("FYP_ENABLE_SKYRA") != "0":
+            try:
+                health = self._fetch_remote_health(settings.REMOTE_SKYRA_URL)
+            except Exception as e:
+                st.state = "unavailable"
+                st.reason = f"Remote Skyra-RL server unreachable at '{settings.REMOTE_SKYRA_URL}' ({type(e).__name__}: {e})."
+                return
+            s2 = health.get("stage2") or {}
+            if not s2.get("available"):
+                st.state = "unavailable"
+                st.reason = s2.get("error") or f"Remote server at '{settings.REMOTE_SKYRA_URL}' has no Skyra-RL model loaded."
+                return
+            self.remote_skyra_url = settings.REMOTE_SKYRA_URL
+            st.details.update({
+                "mode": "remote_gpu",
+                "endpoint": settings.REMOTE_SKYRA_URL,
+                "gpu": health.get("gpu", "unknown"),
+                "hf_repo": s2.get("model_id", "JoeLeelyf/Skyra-RL"),
+                "load_in_4bit": s2.get("load_in_4bit"),
+                "num_frames": s2.get("num_frames"),
+                "max_new_tokens": s2.get("max_new_tokens"),
+                "threshold": settings.THRESHOLDS["stage2_skyra_threshold"],
+            })
+            st.state = "available"
+            return
         if not settings.ENABLE_SKYRA:
             st.state = "disabled"
             st.reason = ("Disabled by default (set FYP_ENABLE_SKYRA=1 on a >=12 GB CUDA GPU to enable "
@@ -465,14 +557,78 @@ class ModelRegistry:
         t_star = float(self.temporal_meta.get("frozen_threshold", settings.THRESHOLDS["stage1_temporal_threshold"]))
         return prob, t_star
 
+    def remote_stage1_score(
+        self,
+        crops_bgr: List[np.ndarray],
+        bboxes: List[List[float]],
+        timestamps: List[float],
+        quality_weights: List[float],
+        use_temporal: bool = True,
+    ) -> Dict[str, Any]:
+        """Send JPEG-encoded face crops to the remote GPU server for Stage-1 scoring."""
+        import base64
+        import cv2
+        import requests
+
+        encoded: List[str] = []
+        for idx, crop in enumerate(crops_bgr):
+            ok, buf = cv2.imencode(".jpg", crop, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+            if not ok:
+                raise RuntimeError(f"Failed to JPEG-encode face crop {idx} for remote Stage-1.")
+            encoded.append(base64.b64encode(buf.tobytes()).decode("ascii"))
+
+        payload = {
+            "crops_jpeg_b64": encoded,
+            "bboxes": bboxes,
+            "timestamps": timestamps,
+            "quality_weights": quality_weights,
+            "use_temporal": bool(use_temporal),
+        }
+        r = requests.post(
+            f"{self.remote_stage1_url}/stage1/score",
+            json=payload,
+            headers=self._remote_headers(),
+            timeout=settings.REMOTE_STAGE1_TIMEOUT,
+        )
+        if r.status_code != 200:
+            raise RuntimeError(f"Remote Stage-1 returned HTTP {r.status_code}: {r.text[:300]}")
+        data = r.json()
+        frame_scores = [float(p) for p in data.get("frame_scores", [])]
+        if len(frame_scores) != len(crops_bgr):
+            raise RuntimeError(
+                f"Remote Stage-1 returned {len(frame_scores)} frame scores for {len(crops_bgr)} crops."
+            )
+        return {
+            "frame_scores": frame_scores,
+            "temporal_score": float(data["temporal_score"]) if data.get("temporal_score") is not None else None,
+            "threshold": float(data.get("threshold", settings.THRESHOLDS["stage1_temporal_threshold"])),
+            "used_temporal": bool(data.get("used_temporal", False)),
+            "method": str(data.get("method", "P3_Temporal_PE")),
+        }
+
     def skyra_analyze_video(self, video_path: Path) -> Dict[str, Any]:
-        """Run Stage-2 Skyra-RL full-scene VLM verification on a video file.
+        """Run Stage-2 Skyra-RL full-scene VLM verification locally or on the remote GPU server.
 
         SkyraVideoDetector.predict_video returns score 0.50 with verdict "Error" when inference
         fails. That placeholder is not a model output, so it is raised as SkyraInferenceError
         instead of being shown as a Stage-2 result.
         """
-        res = self.skyra.predict_video(str(video_path))
+        if self.remote_skyra_url:
+            import requests
+            with open(video_path, "rb") as fh:
+                r = requests.post(
+                    f"{self.remote_skyra_url}/stage2/skyra",
+                    files={"file": (video_path.name, fh, "application/octet-stream")},
+                    headers=self._remote_headers(),
+                    timeout=settings.REMOTE_SKYRA_TIMEOUT,
+                )
+            if r.status_code != 200:
+                raise SkyraInferenceError(
+                    f"Remote Skyra-RL returned HTTP {r.status_code}: {r.text[:300]}"
+                )
+            res = r.json()
+        else:
+            res = self.skyra.predict_video(str(video_path))
         verdict = str(res.get("verdict", ""))
         if verdict not in ("Real", "Fake") or "score" not in res:
             raise SkyraInferenceError(

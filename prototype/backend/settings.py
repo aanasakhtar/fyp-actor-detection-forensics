@@ -71,11 +71,21 @@ SKYRA_FRAMES = int(os.environ.get("FYP_SKYRA_FRAMES", "16"))
 # multi-scene clips and never write its <answer>, which leaves Stage 2 without a verdict.
 SKYRA_MAX_TOKENS = int(os.environ.get("FYP_SKYRA_MAX_TOKENS", "1024"))
 
-# GenD backbone: prefer perception_encoder whenever P3_Temporal_PE weights are present,
-# unless explicitly overridden by FYP_GEND_BACKBONE.
+# Remote GPU forensics server (e.g., Kaggle T4 via cloudflared tunnel).
+# Set FYP_REMOTE_GPU_URL to offload BOTH Stage 1 (GenD PE-L + P3_Temporal_PE)
+# and Stage 2 (Skyra-RL), or override individually with FYP_STAGE1_API_URL / FYP_SKYRA_API_URL.
+REMOTE_GPU_URL = os.environ.get("FYP_REMOTE_GPU_URL", "").strip().rstrip("/")
+REMOTE_STAGE1_URL = os.environ.get("FYP_STAGE1_API_URL", REMOTE_GPU_URL).strip().rstrip("/")
+REMOTE_SKYRA_URL = os.environ.get("FYP_SKYRA_API_URL", REMOTE_GPU_URL).strip().rstrip("/")
+REMOTE_API_KEY = os.environ.get("FYP_REMOTE_API_KEY", "").strip()
+REMOTE_STAGE1_TIMEOUT = int(os.environ.get("FYP_REMOTE_STAGE1_TIMEOUT", "120"))
+REMOTE_SKYRA_TIMEOUT = int(os.environ.get("FYP_REMOTE_SKYRA_TIMEOUT", "300"))
+
+# GenD backbone: prefer perception_encoder whenever P3_Temporal_PE weights are present
+# OR a remote GPU Stage-1 endpoint is configured, unless explicitly overridden.
 if "FYP_GEND_BACKBONE" in os.environ:
     GEND_BACKBONE = os.environ["FYP_GEND_BACKBONE"]
-elif (not DISABLE_TEMPORAL_HEAD) and TEMPORAL_HEAD_PATH.exists():
+elif (not DISABLE_TEMPORAL_HEAD) and (TEMPORAL_HEAD_PATH.exists() or bool(REMOTE_STAGE1_URL)):
     GEND_BACKBONE = "perception_encoder"
 else:
     GEND_BACKBONE = GEND_CFG["selected_default_backbone"]
