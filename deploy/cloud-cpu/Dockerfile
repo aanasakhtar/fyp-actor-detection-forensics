@@ -45,6 +45,10 @@ ENV PYTHONPATH=/app:/app/src \
     FYP_GEND_DEVICE=cpu \
     FYP_ENABLE_SKYRA=0
 
+# Optional build argument: which GenD backbone to download (default: as settings.py decides).
+ARG FYP_GEND_BACKBONE=""
+ENV FYP_GEND_BACKBONE=${FYP_GEND_BACKBONE}
+
 # Download and check every CPU model now, so a cold start does not wait for 2 GB of downloads
 # and a broken model fails the build instead of a visitor's analysis.
 RUN python deploy/cloud-cpu/warm_models.py

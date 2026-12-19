@@ -1,0 +1,29 @@
+// Public CPU copy of the likeness monitoring prototype in GitHub Codespaces.
+// Create it from: https://codespaces.new/aanasakhtar/fyp-actor-detection-forensics?devcontainer_path=.devcontainer/likeness-prototype/devcontainer.json
+// See deploy/codespaces/README.md.
+{
+  "name": "Likeness prototype (CPU server)",
+  "build": {
+    "dockerfile": "../../deploy/cloud-cpu/Dockerfile",
+    "context": "../..",
+    // GenD PE-L, the backbone P3_Temporal_PE was trained on, is downloaded into the image.
+    "args": { "FYP_GEND_BACKBONE": "perception_encoder" }
+  },
+  "hostRequirements": { "cpus": 2, "memory": "8gb", "storage": "32gb" },
+  "remoteUser": "user",
+  "containerUser": "user",
+  "updateRemoteUserUID": false,
+  "containerEnv": {
+    // Inside the workspace (gitignored), so actors and cases survive stops and rebuilds.
+    "FYP_DATA_DIR": "${containerWorkspaceFolder}/prototype/data",
+    "FYP_GEND_BACKBONE": "perception_encoder",
+    "FYP_RUNNER_LABEL": "Codespaces (CPU)",
+    "FYP_MAX_UPLOAD_MB": "150",
+    "FYP_CORS_ORIGINS": "https://aanasakhtar.github.io"
+  },
+  "features": { "ghcr.io/devcontainers/features/github-cli:1": {} },
+  "forwardPorts": [8080],
+  "portsAttributes": { "8080": { "label": "Prototype", "onAutoForward": "silent" } },
+  "postStartCommand": "bash deploy/codespaces/start.sh",
+  "customizations": { "codespaces": { "openFiles": ["deploy/codespaces/README.md"] } }
+}

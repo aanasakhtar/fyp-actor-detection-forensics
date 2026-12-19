@@ -80,7 +80,7 @@ SKYRA_MAX_TOKENS = int(os.environ.get("FYP_SKYRA_MAX_TOKENS", "1024"))
 
 # GenD backbone: prefer perception_encoder whenever P3_Temporal_PE weights are present,
 # unless explicitly overridden by FYP_GEND_BACKBONE.
-if "FYP_GEND_BACKBONE" in os.environ:
+if os.environ.get("FYP_GEND_BACKBONE"):
     GEND_BACKBONE = os.environ["FYP_GEND_BACKBONE"]
 elif (not DISABLE_TEMPORAL_HEAD) and TEMPORAL_HEAD_PATH.exists():
     GEND_BACKBONE = "perception_encoder"
