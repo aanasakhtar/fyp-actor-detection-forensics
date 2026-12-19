@@ -465,13 +465,7 @@ function summaryLine(r) {
   if (r.faces_detected === null || r.faces_detected === undefined) return `<p class="muted">Face detection did not run, so there are no findings.</p>`;
   if (!t.length) return `<p>No faces were detected in the ${r.video?.sampled_frames ?? ""} sampled frames. This does not mean the actor is absent: faces may be small, turned away or between sampled frames.</p>`;
   const c = (s) => t.filter((x) => x.identity.status === s).length;
-  const matchedTracks = t.filter((x) => x.identity.status === "possible_match");
-  const primaryTracks = matchedTracks.length ? matchedTracks : t.filter((x) => x.identity.status === "uncertain");
-  const primaryLabel = matchedTracks.length ? "matched track(s)" : "uncertain track(s)";
-  const a = (s) => primaryTracks.filter((x) => x.alteration.status === s).length;
-  return `<p>${t.length} face track(s): <strong>${c("possible_match")}</strong> possible match, <strong>${c("uncertain")}</strong> uncertain, <strong>${c("no_match")}</strong> not matching
-    ${c("not_assessed") ? `, ${c("not_assessed")} not assessed` : ""}. Of the ${primaryLabel}, <strong>${a("possible_alteration")}</strong> show possible AI alteration,
-    <strong>${a("uncertain")}</strong> are uncertain and <strong>${a("no_alteration_indicated")}</strong> show no alteration indicated.</p>`;
+  return `<p>${t.length} face track(s): <strong>${c("possible_match")}</strong> possible match, <strong>${c("uncertain")}</strong> uncertain, <strong>${c("no_match")}</strong> not matching${c("not_assessed") ? `, ${c("not_assessed")} not assessed` : ""}.</p>`;
 }
 
 function meter(value, lo, hi, opts = {}) {
@@ -495,26 +489,20 @@ function trackCard(t, r, j) {
   return `<div class="track">
     <div class="track-head">
       <div><strong>Face track ${t.track_id}</strong> <span class="muted small">${fmtTime(t.start_sec)} – ${fmtTime(t.end_sec)} · ${t.n_detections} detections</span></div>
-      <div class="row tight">${badge("identity", id.status)} ${id.status === "possible_match" || id.status === "uncertain" ? badge("alteration", al.status) : ""}</div>
+      <div class="row tight">${badge("identity", id.status)}</div>
     </div>
     <div class="track-body">
-      <div class="scores">
+      <div class="scores" style="grid-template-columns:repeat(auto-fit,minmax(220px,1fr))">
         <div class="score"><div class="label">Identity similarity · ArcFace</div>
           <div class="value">${fmt(id.similarity)}</div>
           ${meter(id.similarity, 0, 1, { ticks: [T.identity_uncertain_lower, T.identity_match] })}
           <div class="sub">${idSub}</div></div>
-        <div class="score"><div class="label">Manipulation score · ${esc(al.method || "GenD")} p(fake)</div>
-          <div class="value">${fmt(al.score)}</div>
-          ${meter(al.score, 0, 1, { color: "var(--match)", ticks: [alThr], band: alBand ? [Math.max(0, alThr - alBand), Math.min(1, alThr + alBand)] : undefined })}
-          <div class="sub">${alSub}</div></div>
         <div class="score"><div class="label">Face detection confidence · SCRFD</div>
           <div class="value">${fmt(fd.mean_confidence)}</div>
           ${meter(fd.mean_confidence, 0, 1, { color: "#9aa3b2", ticks: [T.face_detection_min_confidence] })}
           <div class="sub">mean; range ${fmt(fd.min_confidence)}–${fmt(fd.max_confidence)} · eye distance ${fd.median_inter_pupillary_px}px</div></div>
       </div>
       ${t.timeline && t.timeline.length > 1 ? timelineSvg(t, r) : ""}
-      ${al.skyra_verdict ? `<div class="small" style="margin-top:8px"><strong>Stage-2 Skyra-RL:</strong> ${esc(al.skyra_verdict)} (p=${fmt(al.skyra_score)}, Stage-1=${fmt(al.stage1_score)})
-        ${al.skyra_artifacts?.length ? `· Artifacts: ${al.skyra_artifacts.map((a) => `<span class="badge warn">${esc(typeof a === "string" ? a : JSON.stringify(a))}</span>`).join(" ")}` : ""}</div>` : ""}
       ${id.per_actor && id.per_actor.length > 1 ? `<details class="small"><summary>Similarity to each actor checked</summary>
         <table><tr><th>Actor</th><th>Track similarity</th><th>Frame range</th><th>References</th></tr>
         ${id.per_actor.map((p) => `<tr><td>${esc(p.actor_name)}</td><td>${fmt(p.track_similarity)}</td><td>${fmt(p.frame_similarity_min)}–${fmt(p.frame_similarity_max)}</td><td>${p.n_references}</td></tr>`).join("")}</table></details>` : ""}
