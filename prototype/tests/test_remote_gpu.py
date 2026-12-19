@@ -380,3 +380,66 @@ def test_overall_outcome_prefers_possible_match_over_uncertain():
         "identity": "uncertain",
         "alteration": "possible_alteration",
     }
+
+
+def test_video_level_stage1_exit_skips_stage2_for_secondary_tracks(tmp_path, monkeypatch):
+    """If a matched actor track already exits Stage 1 as FAKE, do not call Skyra-RL for a leftover 1-frame side track."""
+    import cv2
+    from pipeline.detection.detection_utils import FaceDetection
+    from prototype.backend import analysis, models, settings
+
+    vid = tmp_path / "multi_track.mp4"
+    writer = cv2.VideoWriter(str(vid), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (240, 160))
+    for _ in range(8):
+        writer.write(np.full((160, 240, 3), 120, dtype=np.uint8))
+    writer.release()
+
+    kps_l = np.array([[45, 60], [85, 60], [65, 82], [50, 108], [80, 108]], dtype=np.float32)
+    kps_r = np.array([[155, 60], [195, 60], [175, 82], [160, 108], [190, 108]], dtype=np.float32)
+    ref_emb = np.zeros(512, dtype=np.float32)
+    ref_emb[0] = 1.0
+    actors = [{"id": 1, "name": "Demo Actor", "embeddings": [ref_emb.tolist()]}]
+
+    class _TwoTrackSCRFD:
+        def detect_frame(self, img, frame_idx=0, timestamp_sec=0.0):
+            dets = [FaceDetection(frame_idx, timestamp_sec, np.array([25, 35, 105, 130], dtype=np.float32), 0.95, kps_l.copy())]
+            if frame_idx == 0:
+                dets.append(FaceDetection(frame_idx, timestamp_sec, np.array([135, 35, 215, 130], dtype=np.float32), 0.90, kps_r.copy()))
+            return dets
+
+    class _FakeArcFace:
+        def extract_embedding(self, crop):
+            return ref_emb.copy()
+
+    skyra_calls = []
+    reg = models.registry
+    reg.scrfd = _TwoTrackSCRFD()
+    reg.arcface = _FakeArcFace()
+    reg.gend = object()
+    reg.temporal_head = None
+    reg.skyra = object()
+    reg.remote_stage1_url = None
+    reg.remote_skyra_url = None
+    for k in ("scrfd", "arcface", "gend", "skyra"):
+        reg.status[k].state = "available"
+    reg.status["temporal_head"].state = "disabled"
+
+    monkeypatch.setattr(settings, "GEND_BACKBONE", "perception_encoder")
+    monkeypatch.setattr(models.ModelRegistry, "ensure", lambda self, key: self.status[key])
+    # First track (multiple frames) scores 0.85 (FAKE exit); second 1-frame track scores 0.05 (would escalate alone).
+    monkeypatch.setattr(
+        models.ModelRegistry,
+        "gend_scores",
+        lambda self, crops, batch_size=8: ([0.85] * len(crops)) if len(crops) > 1 else [0.05],
+    )
+    monkeypatch.setattr(
+        models.ModelRegistry,
+        "skyra_analyze_video",
+        lambda self, vp: skyra_calls.append(str(vp)) or {"score": 0.004, "verdict": "Real", "reasoning": "", "artifacts": []},
+    )
+
+    res = analysis.analyse_video(vid, actors, 1, lambda *a: None)
+    assert skyra_calls == []
+    assert res["stage2_video_result"] is None
+    assert res["outcome"] == {"identity": "possible_match", "alteration": "possible_alteration"}
+    assert all(t["alteration"].get("decided_by") != "Pending_Stage2_Skyra" for t in res["tracks"])

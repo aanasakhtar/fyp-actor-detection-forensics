@@ -536,11 +536,26 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
 
     # ---------------------------------------------------------------- 5. stage2 (Selective Skyra-RL Cascade)
     t_s2 = time.time()
-    escalated_tracks = [t for t in candidates if t["alteration"].get("escalated_to_stage2")]
+    stage1_video_flagged = any(
+        t["identity"]["status"] == "possible_match"
+        and t["alteration"].get("status") == "possible_alteration"
+        and not t["alteration"].get("escalated_to_stage2")
+        for t in candidates
+    )
+    if stage1_video_flagged:
+        for t in candidates:
+            if t["alteration"].get("decided_by") == "Pending_Stage2_Skyra":
+                t["alteration"]["escalated_to_stage2"] = False
+                t["alteration"]["decided_by"] = "Stage1_Only (video exited at Stage 1)"
+        escalated_tracks = []
+    else:
+        escalated_tracks = [t for t in candidates if t["alteration"].get("escalated_to_stage2")]
     no_face_escalation = (len(track_list) == 0)
     stage2_video_result: Optional[Dict[str, Any]] = None
 
-    if not escalated_tracks and not no_face_escalation:
+    if stage1_video_flagged:
+        st.set("stage2", "skipped", "Stage-1 flagged possible AI alteration on a matched actor track (Stage-2 GPU compute saved).", 0.90)
+    elif not escalated_tracks and not no_face_escalation:
         has_s1_exit = any(str(t["alteration"].get("decided_by", "")).startswith("Stage1_") for t in candidates)
         s1_label = "P3_Temporal_PE" if any(t["alteration"].get("method") == "P3_Temporal_PE" for t in candidates) else f"GenD ({settings.GEND_BACKBONE})"
         msg_s2 = (f"Stage-1 {s1_label} exited with high confidence (Stage-2 GPU compute saved)."

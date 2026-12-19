@@ -367,6 +367,12 @@ function renderJob(j) {
   const running = j.status === "queued" || j.status === "running";
   const tracks = r.tracks || [];
   const ordered = [...tracks].sort((a, b) => rankTrack(b) - rankTrack(a) || a.start_sec - b.start_sec);
+  const overallAlt = r.outcome?.alteration;
+  const primaryCards = ordered.filter((t, i) =>
+    i === 0 || (t.identity?.status === "possible_match" && ((t.n_detections || 0) >= 2 || t.alteration?.status === overallAlt))
+  );
+  const secondaryCards = ordered.filter((t) => !primaryCards.includes(t));
+  const hideConflictingStage2 = overallAlt === "possible_alteration" && r.stage2_video_result?.verdict === "Real";
   $app.innerHTML = `
     <div class="page-head"><div>
       <div class="small"><a href="#/monitor">← Monitoring</a></div>
@@ -382,11 +388,13 @@ function renderJob(j) {
         <div class="panel">
           <h2>Findings by face track</h2>
           ${running ? `<div class="progress"><span style="width:${Math.round(j.progress * 100)}%"></span></div><p class="muted small">Processing… findings appear when the analysis finishes.</p>` : ""}
+          ${!running && j.status !== "failed" ? videoVerdictBanner(r, ordered) : ""}
           ${!running && j.status !== "failed" ? summaryLine(r) : ""}
           ${!running && tracks.length ? `<div class="legend" style="margin:6px 0 14px">
               <span style="--c:var(--accent)">Identity similarity (ArcFace)</span><span style="--c:var(--match)">Manipulation score (GenD)</span><span style="--c:#9aa3b2">Face detection confidence (SCRFD)</span></div>` : ""}
-          ${ordered.map((t) => trackCard(t, r, j)).join("")}
-          ${r.stage2_video_result && r.stage2_video_result.state === "available" ? `<div class="panel" style="margin-top:14px">
+          ${primaryCards.map((t) => trackCard(t, r, j)).join("")}
+          ${secondaryCards.length ? `<details style="margin-top:12px"><summary class="small muted">Show ${secondaryCards.length} secondary / single-frame track(s)</summary><div style="margin-top:10px">${secondaryCards.map((t) => trackCard(t, r, j)).join("")}</div></details>` : ""}
+          ${!hideConflictingStage2 && r.stage2_video_result && r.stage2_video_result.state === "available" ? `<div class="panel" style="margin-top:14px">
             <h3>Stage-2 Skyra-RL full-scene VLM verification</h3>
             <div class="small">Verdict: <strong>${esc(r.stage2_video_result.verdict)}</strong> · p(fake) = <strong>${fmt(r.stage2_video_result.score)}</strong> · Decided by: <code>${esc(r.stage2_video_result.decided_by || "Skyra-RL")}</code></div>
             ${r.stage2_video_result.artifacts?.length ? `<div class="small" style="margin-top:6px">Artifacts: ${r.stage2_video_result.artifacts.map((a) => `<span class="badge warn">${esc(typeof a === "string" ? a : JSON.stringify(a))}</span>`).join(" ")}</div>` : ""}
@@ -430,7 +438,26 @@ function renderJob(j) {
 function rankTrack(t) {
   const id = { possible_match: 3, uncertain: 2, no_match: 1 }[t.identity.status] || 0;
   const al = { possible_alteration: 3, uncertain: 2, no_alteration_indicated: 1 }[t.alteration.status] || 0;
-  return id * 10 + al;
+  return id * 10000 + al * 1000 + Math.min(999, t.n_detections || 0);
+}
+
+function videoVerdictBanner(r, ordered) {
+  const o = r.outcome;
+  if (!o || !o.alteration || o.alteration === "not_assessed") return "";
+  const isFake = o.alteration === "possible_alteration";
+  const isUnc = o.alteration === "uncertain";
+  const cls = isFake ? "error" : isUnc ? "" : "info";
+  const title = isFake ? "Overall verdict: Possible AI alteration" : isUnc ? "Overall verdict: Uncertain — needs review" : "Overall verdict: No alteration indicated";
+  const primary = ordered[0];
+  const actor = primary?.identity?.actor_name || "";
+  const score = primary?.alteration?.score ?? r.stage2_video_result?.score;
+  const decidedBy = primary?.alteration?.decided_by || r.stage2_video_result?.decided_by || "";
+  const bits = [
+    actor ? `Primary subject: <strong>${esc(actor)}</strong>` : "",
+    score !== null && score !== undefined ? `p(fake) = <strong>${fmt(score)}</strong>` : "",
+    decidedBy ? `Decided by <code>${esc(decidedBy)}</code>` : "",
+  ].filter(Boolean).join(" · ");
+  return `<div class="notice ${cls}" style="margin-bottom:12px"><strong>${title}</strong>${bits ? `<div class="small" style="margin-top:4px">${bits}</div>` : ""}</div>`;
 }
 
 function summaryLine(r) {
