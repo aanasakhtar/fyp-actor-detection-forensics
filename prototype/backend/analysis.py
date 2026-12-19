@@ -741,6 +741,8 @@ def _overall_outcome(
     id_rank = ["no_match", "uncertain", "possible_match"]
     alt_rank = ["not_assessed", "no_alteration_indicated", "uncertain", "possible_alteration"]
     ident = max((t["identity"]["status"] for t in tracks), key=id_rank.index)
-    matched = [t for t in tracks if t["identity"]["status"] in ("possible_match", "uncertain")]
-    alt = max((t["alteration"]["status"] for t in matched), key=alt_rank.index) if matched else "not_assessed"
+    primary = [t for t in tracks if t["identity"]["status"] == "possible_match"]
+    if not primary:
+        primary = [t for t in tracks if t["identity"]["status"] == "uncertain"]
+    alt = max((t["alteration"]["status"] for t in primary), key=alt_rank.index) if primary else "not_assessed"
     return {"identity": ident, "alteration": alt}

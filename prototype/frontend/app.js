@@ -438,9 +438,12 @@ function summaryLine(r) {
   if (r.faces_detected === null || r.faces_detected === undefined) return `<p class="muted">Face detection did not run, so there are no findings.</p>`;
   if (!t.length) return `<p>No faces were detected in the ${r.video?.sampled_frames ?? ""} sampled frames. This does not mean the actor is absent: faces may be small, turned away or between sampled frames.</p>`;
   const c = (s) => t.filter((x) => x.identity.status === s).length;
-  const a = (s) => t.filter((x) => x.alteration.status === s).length;
+  const matchedTracks = t.filter((x) => x.identity.status === "possible_match");
+  const primaryTracks = matchedTracks.length ? matchedTracks : t.filter((x) => x.identity.status === "uncertain");
+  const primaryLabel = matchedTracks.length ? "matched track(s)" : "uncertain track(s)";
+  const a = (s) => primaryTracks.filter((x) => x.alteration.status === s).length;
   return `<p>${t.length} face track(s): <strong>${c("possible_match")}</strong> possible match, <strong>${c("uncertain")}</strong> uncertain, <strong>${c("no_match")}</strong> not matching
-    ${c("not_assessed") ? `, ${c("not_assessed")} not assessed` : ""}. Of the matched or uncertain tracks, <strong>${a("possible_alteration")}</strong> show possible AI alteration,
+    ${c("not_assessed") ? `, ${c("not_assessed")} not assessed` : ""}. Of the ${primaryLabel}, <strong>${a("possible_alteration")}</strong> show possible AI alteration,
     <strong>${a("uncertain")}</strong> are uncertain and <strong>${a("no_alteration_indicated")}</strong> show no alteration indicated.</p>`;
 }
 

@@ -357,3 +357,26 @@ def test_nontemporal_gend_escalates_uncertain_to_skyra_and_exits_on_high_score(t
     assert "-> Skyra-RL" in alt_lo["method"]
     expected_thr_hi = float(settings.THRESHOLDS["alteration_decision"]) + float(settings.THRESHOLDS["alteration_uncertainty_margin"])
     assert alt_lo["stage1_threshold"] == pytest.approx(expected_thr_hi)
+
+
+def test_overall_outcome_prefers_possible_match_over_uncertain():
+    from prototype.backend.analysis import _overall_outcome
+
+    tracks_mixed = [
+        {"identity": {"status": "possible_match"}, "alteration": {"status": "no_alteration_indicated"}},
+        {"identity": {"status": "uncertain"}, "alteration": {"status": "possible_alteration"}},
+        {"identity": {"status": "no_match"}, "alteration": {"status": "not_assessed"}},
+    ]
+    assert _overall_outcome(tracks_mixed, identity_ok=True) == {
+        "identity": "possible_match",
+        "alteration": "no_alteration_indicated",
+    }
+
+    tracks_uncertain_only = [
+        {"identity": {"status": "uncertain"}, "alteration": {"status": "possible_alteration"}},
+        {"identity": {"status": "no_match"}, "alteration": {"status": "not_assessed"}},
+    ]
+    assert _overall_outcome(tracks_uncertain_only, identity_ok=True) == {
+        "identity": "uncertain",
+        "alteration": "possible_alteration",
+    }
