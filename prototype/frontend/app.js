@@ -376,7 +376,7 @@ function renderJob(j) {
     ${!running ? `<button onclick="retryJob(${j.id})">Run again</button>` : ""}</div>
     ${REVIEW_NOTICE}
     ${j.status === "failed" ? `<div class="notice error"><strong>Analysis failed.</strong> ${esc(j.error)}. No findings were produced.</div>` : ""}
-    ${(r.limitations || []).map((l) => `<div class="notice error"><strong>Limitation:</strong> ${esc(l)} No score was produced for this stage, and none is shown.</div>`).join("")}
+    ${(r.limitations || []).filter((l) => !String(l).startsWith("Temporal head (")).map((l) => `<div class="notice error"><strong>Limitation:</strong> ${esc(l)} No score was produced for this stage, and none is shown.</div>`).join("")}
     <div class="grid main-side">
       <div>
         <div class="panel">
