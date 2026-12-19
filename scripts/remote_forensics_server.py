@@ -23,6 +23,7 @@ Optional API key protection:
 from __future__ import annotations
 
 import argparse
+import asyncio
 import base64
 import glob
 import os
@@ -300,8 +301,18 @@ def _score_temporal(
     probs_np = np.asarray(pe_probs, dtype=np.float32)
     vm_np = np.ones((seq_len,), dtype=bool)
     cues_np, _, _ = compute_temporal_cues(
-        embs_np, embs_np, probs_np, probs_np, bboxes, timestamps, quality_weights, vm_np
+        embs_np,
+        np.zeros((seq_len, 0), dtype=np.float32),
+        probs_np,
+        np.zeros((seq_len,), dtype=np.float32),
+        bboxes,
+        timestamps,
+        quality_weights,
+        vm_np,
     )
+    # Match scripts/train_and_eval_adapted_stage1.py::_forward_head_batch("P3_Temporal_PE"):
+    # zero out CLIP-specific temporal cue channels [clip_delta_norm=1, clip_cos=3, logit_clip=5, clip_prob_diff=7].
+    cues_np[:, [1, 3, 5, 7]] = 0.0
     num_priors = int(getattr(state.temporal_head, "num_prior_logits", 1))
     priors_np = prob_to_logit(probs_np)[:, None]
     if num_priors > 1:
@@ -395,8 +406,11 @@ def create_app(
                 tmp_path = tmp.name
                 while chunk := await file.read(1 << 20):
                     tmp.write(chunk)
-            with srv_state.gpu_lock:
-                res = srv_state.skyra.predict_video(tmp_path)
+            def _run_skyra() -> Dict[str, Any]:
+                with srv_state.gpu_lock:
+                    return srv_state.skyra.predict_video(tmp_path)
+
+            res = await asyncio.to_thread(_run_skyra)
         except Exception as e:
             raise HTTPException(502, f"Skyra-RL inference failed: {type(e).__name__}: {e}")
         finally:

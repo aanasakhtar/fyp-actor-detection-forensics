@@ -535,8 +535,18 @@ class ModelRegistry:
         vm_np = np.ones((T,), dtype=bool)
 
         cues_np, _, _ = compute_temporal_cues(
-            embs_np, embs_np, probs_np, probs_np, bboxes_np, ts_np, qw_np, vm_np
+            embs_np,
+            np.zeros((T, 0), dtype=np.float32),
+            probs_np,
+            np.zeros((T,), dtype=np.float32),
+            bboxes_np,
+            ts_np,
+            qw_np,
+            vm_np,
         )
+        # Match scripts/train_and_eval_adapted_stage1.py::_forward_head_batch("P3_Temporal_PE"):
+        # zero out CLIP-specific temporal cue channels [clip_delta_norm=1, clip_cos=3, logit_clip=5, clip_prob_diff=7].
+        cues_np[:, [1, 3, 5, 7]] = 0.0
         num_priors = int(getattr(self.temporal_head, "num_prior_logits", 1))
         priors_np = prob_to_logit(probs_np)[:, None]
         if num_priors > 1:

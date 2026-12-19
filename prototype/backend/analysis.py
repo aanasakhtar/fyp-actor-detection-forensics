@@ -390,7 +390,12 @@ def analyse_video(video_path: Path, actors: List[Dict[str, Any]], job_id: int,
             if not use_temporal and th.state in ("unavailable", "disabled") and th.reason:
                 limitations.append(f"Temporal head ({th.state}): {th.reason} Falling back to frame-averaged GenD.")
             scale = float(settings.GEND_CFG["preprocessing"]["bbox_expansion_factor"])
-            size = tuple(settings.GEND_CFG["preprocessing"]["crop_size"])
+            # GenD_PE_L expects native 336x336 crops (matching Phase A training: pe_model.get_target_size()).
+            size = (
+                (336, 336)
+                if settings.GEND_BACKBONE.lower().strip() == "perception_encoder"
+                else tuple(settings.GEND_CFG["preprocessing"]["crop_size"])
+            )
             for ci, t in enumerate(candidates):
                 ds = sorted(tracks[t["track_id"]]["detections"], key=lambda d: d["frame_index"])
                 crops, used = [], []

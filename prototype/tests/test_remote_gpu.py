@@ -238,3 +238,53 @@ def test_remote_server_blocks_dinov3():
     state.load_stage1(backbone="dinov3_vitl16")
     assert state.gend is None
     assert "explicitly blocked" in (state.stage1_error or "").lower()
+
+
+def test_temporal_cue_zeroing_matches_training_forward():
+    from scripts.remote_forensics_server import _score_temporal
+    from scripts.train_and_eval_adapted_stage1 import _forward_head_batch
+    from pipeline.forensics.stage1_heads import compute_temporal_cues, prob_to_logit
+    from prototype.backend import models
+
+    torch.manual_seed(7)
+    rng = np.random.default_rng(7)
+    T, D = 6, 16
+    embs = rng.normal(size=(T, D)).astype(np.float32)
+    probs = np.array([0.99, 0.25, 0.95, 0.12, 0.88, 0.70], dtype=np.float32)
+    bboxes = np.tile([0.5, 0.5, 0.2, 0.3], (T, 1)).astype(np.float32)
+    ts = np.arange(T, dtype=np.float32) * 0.1
+    qw = np.linspace(0.6, 0.95, T, dtype=np.float32)
+    vm = np.ones((T,), dtype=bool)
+
+    head = TemporalConsistencyHead(emb_dim=D, cue_dim=11, num_prior_logits=1, d_model=32)
+    head.eval()
+
+    # Reference training forward pass (with non-zero dummy CLIP inputs to ensure zeroing is enforced)
+    cues_with_clip, _, _ = compute_temporal_cues(embs, embs, probs, probs, bboxes, ts, qw, vm)
+    priors = np.stack([prob_to_logit(probs), prob_to_logit(probs)], axis=-1).astype(np.float32)
+    with torch.no_grad():
+        train_logit = _forward_head_batch(
+            "P3_Temporal_PE",
+            head,
+            torch.from_numpy(embs).unsqueeze(0),
+            torch.from_numpy(embs).unsqueeze(0),
+            torch.from_numpy(priors).unsqueeze(0),
+            torch.from_numpy(cues_with_clip).unsqueeze(0),
+            torch.from_numpy(qw).unsqueeze(0),
+            torch.from_numpy(vm).unsqueeze(0),
+        ).squeeze()
+        expected_prob = float(torch.sigmoid(train_logit).item())
+
+    # Remote server helper must match training bit-for-bit
+    state = ForensicsServerState()
+    state.temporal_head = head
+    state.temporal_meta = {"frozen_threshold": 0.9564}
+    remote_prob = _score_temporal(state, embs, probs.tolist(), bboxes, ts, qw)
+    assert remote_prob == pytest.approx(expected_prob, abs=1e-6)
+
+    # Local ModelRegistry helper must match training bit-for-bit
+    reg = models.ModelRegistry()
+    reg.temporal_head = head
+    reg.temporal_meta = {"frozen_threshold": 0.9564}
+    local_prob, _ = reg.score_temporal_sequence(embs, probs.tolist(), bboxes, ts, qw)
+    assert local_prob == pytest.approx(expected_prob, abs=1e-6)
