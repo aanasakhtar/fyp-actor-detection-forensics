@@ -205,11 +205,28 @@ def _ytdlp(url: str, dest_dir: Path, progress: ProgressFn) -> Tuple[Path, Dict[s
         opts["merge_output_format"] = "mp4"
     if rts := js_runtimes():
         opts["js_runtimes"] = rts     # YouTube's player challenges are solved with an external JS runtime
+        opts["remote_components"] = ["ejs:github"]
 
     progress("Resolving the link with yt-dlp", None)
     try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+        except yt_dlp.utils.DownloadError as first_err:
+            err_txt = str(first_err)
+            if "403" in err_txt or "Requested format" in err_txt:
+                _cleanup(dest_dir, stem)
+                progress("Retrying with HLS/m3u8 fallback format", None)
+                fallback_opts = dict(opts)
+                fallback_opts["format"] = (
+                    "bv*[height<=720][ext=mp4][vcodec^=avc1][protocol^=m3u8]/"
+                    "bv*[height<=720][protocol^=m3u8]/"
+                    "bv*[height<=480][ext=mp4]/b"
+                )
+                with yt_dlp.YoutubeDL(fallback_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+            else:
+                raise
     except yt_dlp.utils.DownloadError as e:
         _cleanup(dest_dir, stem)
         msg = str(e).replace("ERROR: ", "").strip()
