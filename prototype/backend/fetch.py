@@ -195,9 +195,11 @@ def _ytdlp(url: str, dest_dir: Path, progress: ProgressFn) -> Tuple[Path, Dict[s
         "max_filesize": limit,
         "restrictfilenames": True,
         "retries": 3,
-        # Merge separate video and audio streams when ffmpeg is present, otherwise take the best single file.
-        "format": ("bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b" if has_ffmpeg
-                   else "b[height<=1080][ext=mp4]/b[height<=1080]/b"),
+        # Merge separate video and audio streams when ffmpeg is present, otherwise take the best single file
+        # (falling back to H.264 MP4 video-only, since the forensic pipeline reads frames only).
+        "format": ("bv*[height<=1080][ext=mp4]+ba[ext=m4a]/bv*[height<=1080]+ba/b[height<=1080]/b/bv*[height<=1080][ext=mp4][vcodec^=avc1]/bv*[height<=1080][ext=mp4]/bv*"
+                   if has_ffmpeg
+                   else "b[height<=1080][ext=mp4]/b[height<=1080]/b/bv*[height<=1080][ext=mp4][vcodec^=avc1]/bv*[height<=1080][ext=mp4]/bv*[height<=1080]/bv*"),
     }
     if has_ffmpeg:
         opts["merge_output_format"] = "mp4"
