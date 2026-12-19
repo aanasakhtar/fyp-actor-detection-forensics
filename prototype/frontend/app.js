@@ -391,7 +391,7 @@ function renderJob(j) {
           ${!running && j.status !== "failed" ? videoVerdictBanner(r, ordered) : ""}
           ${!running && j.status !== "failed" ? summaryLine(r) : ""}
           ${!running && tracks.length ? `<div class="legend" style="margin:6px 0 14px">
-              <span style="--c:var(--accent)">Identity similarity (ArcFace)</span><span style="--c:var(--match)">Manipulation score (GenD)</span><span style="--c:#9aa3b2">Face detection confidence (SCRFD)</span></div>` : ""}
+              <span style="--c:var(--accent)">Identity similarity (ArcFace)</span><span style="--c:#9aa3b2">Face detection confidence (SCRFD)</span></div>` : ""}
           ${primaryCards.map((t) => trackCard(t, r, j)).join("")}
           ${secondaryCards.length ? `<details style="margin-top:12px"><summary class="small muted">Show ${secondaryCards.length} secondary / single-frame track(s)</summary><div style="margin-top:10px">${secondaryCards.map((t) => trackCard(t, r, j)).join("")}</div></details>` : ""}
           ${!hideConflictingStage2 && r.stage2_video_result && r.stage2_video_result.state === "available" ? `<div class="panel" style="margin-top:14px">
@@ -519,16 +519,25 @@ function trackCard(t, r, j) {
         <table><tr><th>Actor</th><th>Track similarity</th><th>Frame range</th><th>References</th></tr>
         ${id.per_actor.map((p) => `<tr><td>${esc(p.actor_name)}</td><td>${fmt(p.track_similarity)}</td><td>${fmt(p.frame_similarity_min)}–${fmt(p.frame_similarity_max)}</td><td>${p.n_references}</td></tr>`).join("")}</table></details>` : ""}
       <h3 style="margin-top:14px">Evidence frames</h3>
-      <div class="evidence">${(t.evidence || []).map((e) => `<div class="ev">
+      <div class="evidence">${(t.evidence || []).map((e) => {
+        const why = e.why === "highest manipulation score" ? "sampled evidence frame" : e.why;
+        const matchBadge = e.similarity === null || e.similarity === undefined
+          ? `<span class="badge">Not assessed</span>`
+          : e.similarity >= T.identity_match
+            ? `<span class="badge ok">Match</span>`
+            : e.similarity >= T.identity_uncertain_lower
+              ? `<span class="badge warn">Uncertain</span>`
+              : `<span class="badge">Not a match</span>`;
+        return `<div class="ev">
         <div class="imgs"><img src="${esc(e.frame_url)}" data-zoom="${esc(e.frame_url)}" alt="Frame at ${fmtTime(e.timestamp_sec)}">
           ${e.face_url ? `<img class="face" src="${esc(e.face_url)}" data-zoom="${esc(e.face_url)}" alt="Face crop">` : ""}</div>
         <div class="meta">
-          <div><span><a href="javascript:seek(${e.timestamp_sec})">${fmtTime(e.timestamp_sec)}</a></span><span class="muted">${esc(e.why)}</span></div>
+          <div><span><a href="javascript:seek(${e.timestamp_sec})">${fmtTime(e.timestamp_sec)}</a></span><span class="muted">${esc(why)}</span></div>
+          <div><span class="muted">Actor match</span>${matchBadge}</div>
           <div><span class="muted">Detection</span><span>${fmt(e.det_conf)}</span></div>
           <div><span class="muted">Identity similarity</span><span>${fmt(e.similarity)}</span></div>
-          <div><span class="muted">Manipulation score</span><span>${fmt(e.manipulation_score)}</span></div>
-          ${e.gend_crop_url ? `<div><span class="muted">GenD input crop</span><a href="javascript:void(0)" data-zoom="${esc(e.gend_crop_url)}">view</a></div>` : ""}
-        </div></div>`).join("")}</div>
+        </div></div>`;
+      }).join("")}</div>
     </div></div>`;
 }
 
@@ -546,9 +555,8 @@ function timelineSvg(t, r) {
   return `<svg class="timeline" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" role="img" aria-label="Scores over time for track ${t.track_id}">
     <line x1="${P}" x2="${W - P}" y1="${y(0)}" y2="${y(0)}" stroke="#d5d9e0"/><line x1="${P}" x2="${W - P}" y1="${y(1)}" y2="${y(1)}" stroke="#eef0f3"/>
     <line x1="${P}" x2="${W - P}" y1="${y(r.thresholds.identity_match)}" y2="${y(r.thresholds.identity_match)}" stroke="#2b59c3" stroke-dasharray="3 4" opacity=".4"/>
-    <line x1="${P}" x2="${W - P}" y1="${y(r.thresholds.alteration_decision)}" y2="${y(r.thresholds.alteration_decision)}" stroke="#b3261e" stroke-dasharray="3 4" opacity=".4"/>
     <rect x="${x(t.start_sec)}" y="${P - 8}" width="${Math.max(2, x(t.end_sec) - x(t.start_sec))}" height="4" fill="#9aa3b2" rx="2"/>
-    ${line("det_conf", "#9aa3b2", "2 3")}${line("similarity", "#2b59c3")}${line("manipulation_score", "#b3261e")}
+    ${line("det_conf", "#9aa3b2", "2 3")}${line("similarity", "#2b59c3")}
     <text x="${P}" y="${H - 4}" font-size="11" fill="#5f6877">0:00</text><text x="${W - P}" y="${H - 4}" font-size="11" fill="#5f6877" text-anchor="end">${fmtTime(dur)}</text>
   </svg>`;
 }
